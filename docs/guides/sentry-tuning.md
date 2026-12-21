@@ -12,15 +12,15 @@
   - 两舵轮对称位于 `(±184, ±184) mm`，旋转半径 $R = 184\sqrt{2} = 0.2602\text{ m}$，对角轴距 $0.5204\text{ m}$。
   - 舵轮包胶外径 $96\text{ mm}$（半径 $r = 0.048\text{ m}$），偏心距 $< 1\text{ mm}$（可按中心舵轮建模）。
   - 舵向 GM6020 为 **1:1 直驱、转子朝下**（A/B 两轮同极性，与转子朝上的小 Yaw 极性相反）。
-- **推荐底盘坐标系（零 45° 误差，最易标定）**：
-  - 定义底盘 **`+X` = 舵轮 B 指向舵轮 A 的对角线方向**，此时模块位置为 $r_A = (+R, 0)$、$r_B = (-R, 0)$，小陀螺切线正好是精确的 **`±90°`（`±2048 ticks`）**，与 `config/robots/sentry_swerve.c` 现有 `spin_tangent_offset_ticks = {+2048, -2048}` 完全吻合。
+- **实测底盘坐标系（FLU，零 45° 误差）**：
+  - 定义底盘 **`+X` = 舵轮 A 指向舵轮 B 的对角线方向**（与两从动全向轮滚动方向平行），此时模块位置为 $r_A = (-R, 0)$（正后）、$r_B = (+R, 0)$（正前），配合 `steer_ccw_sign = -1`，小陀螺逆时针切线为精确的 **`+2048`（A）/ `-2048`（B）**，与 `config/robots/sentry_swerve.c` 一致。
 
 ### 1.2 推荐的 2 舵轮最佳运动算法（已集成在固件中）
 对 2 主动舵轮 + 2 从动全向轮，最优控制算法不是“要么纯平移要么纯旋转”的分段切换，而是**全向刚体逆运动学 + 四项防打架保护**：
 
 1. **精确刚体速度合成（支持小陀螺边转边走与 Nav2 任意曲率弧线）**
-   在 B→A 对角线底盘系中，给定目标车体速度 $(v_x, v_y, \omega)$：
-   $$v_A = \begin{bmatrix} v_x \\ v_y + \omega R \end{bmatrix}, \qquad v_B = \begin{bmatrix} v_x \\ v_y - \omega R \end{bmatrix}$$
+   在 A→B 对角线 FLU 底盘系中，给定目标车体速度 $(v_x, v_y, \omega)$：
+   $$v_A = \begin{bmatrix} v_x \\ v_y - \omega R \end{bmatrix}, \qquad v_B = \begin{bmatrix} v_x \\ v_y + \omega R \end{bmatrix}$$
    每只舵轮独立解出目标航向 $\theta_i = \operatorname{atan2}(v_{iy}, v_{ix})$ 与驱动目标 $\|v_i\|$（`swerve_chassis_strategy.c` 中当 `enable_spin_translate_mix = true` 时即按此精确向量合成）。
 2. **同比例饱和缩放（Desaturation）**
    若 $\max(\|v_A\|, \|v_B\|) > v_{\max}$，对两只轮子同乘 $v_{\max} / \max(\|v_A\|, \|v_B\|)$，保持瞬时旋转中心（ICR）不变，避免饱和时车体走歪。
@@ -38,6 +38,15 @@
 ## 二、底盘标定与调参步骤（Phase 1：先调明白底盘）
 
 全程保证 **Phase 1 默认配置 `s_dual_yaw.enabled = false`**（小 Yaw 强制 0 出力）。
+
+### 每次实机实验前
+
+1. 确认车型、构建变体、ELF 摘要及板上镜像匹配；普通固件与 `SENTRY_STAND_TUNE_YAW_ONLY` 的 Pitch 使能及扫描上限不同。
+2. 确认独立急停、架空状态、机械限位、遥控器及 USB 控制权；网页 ARM/DISARM 仅反映主机请求，不证明板上 CAN 状态。
+3. 先启动 `gimbal_monitor.py --elf <匹配的ELF> --csv <新文件>`，确认实际出现 CSV 数据行、`callback_count` 与 `tick_ms` 持续递增、反馈年龄及轴 ID 正确，随后再发运动指令。
+4. CAN 连续 JSONL 采样使用 `can_calibrate.py --mode watch --duration 0 --json`；有限时长 `--duration N --json` 或 `sweep` 只输出汇总报告。
+5. 同一 ST-Link 探针由一个采集工具独占；监控的 `command_raw` 是适配层反转前的服务请求，须结合 `command_unit` 与 `command_status` 判读。
+6. 无遥控自主控制须明确核对 `SX_AUTONOMY=0x40`、有效期及控制源，视觉帧、导航速度与 SX 保活分别检查。
 
 ### 第 1 步：CAN 在线确认 + 手转标定（遥控关闭、24V 上电、底盘架空）
 在 NUC 上运行实时探针：
@@ -91,11 +100,11 @@ uv run --with pyserial python3 scripts/sentry_web_teleop.py
 - **DISARM** 或 **空格 / E-STOP** 取消脉冲并撤销自主控制。页面失焦、隐藏或心跳超时（默认 0.30 s）也会触发停车，恢复控制须重新点 **ARM**。网页急停只作用于 SX，不能切断电源或覆盖遥控器输入。
 
 ### 第 3 步：落地自动微调（平行度 + 小陀螺丝滑度）
-1. **消除内八/外八误差 $d = (\delta_A - \delta_B)/2$（最敏感方向 = 沿 B→A 对角线往返直行）**
-   - 保持大/小 Yaw 相对底盘静止，以低速（`0.2~0.3 m/s`）沿 `+X` 前进、再沿 `-X` 后退，记录 `can_calibrate.py --with-imu --json` 中的稳态 `gyro_z_deg_s`。
-   - 计算奇对称角速度 $\omega_{\text{odd}} = (\bar\omega_+ - \bar\omega_-)/2$（自动抵消陀螺仪零偏），得平行度误差：
-     $$\hat d \approx \frac{R\,\omega_{\text{odd}}}{u}\quad(\text{rad})$$
-   - 按 70% 步长反方向微调两零点：$Z_A \leftarrow Z_A - 0.7 s K \hat d$、$Z_B \leftarrow Z_B + 0.7 s K \hat d$（$K = 8192 / 2\pi$，单次上限 1°），1~2 轮即可把两轮平行度压到 `< 0.25°`。
+1. **消除内八/外八误差 $d = (\delta_A - \delta_B)/2$（最敏感方向 = 沿 A→B 对角线往返直行）**
+   - 保持大/小 Yaw 相对底盘静止（顶部 IMU 随云台运动，开启世界航向稳像会污染底盘角速度），先排除单轮机械摩擦不均，再以低速（`0.2~0.3 m/s`）沿 `+X` 前进、再沿 `-X` 后退，记录 `can_calibrate.py --with-imu --json` 中的稳态 `gyro_z_deg_s`。
+   - 计算奇对称角速度 $\omega_{\text{odd}} = (\bar\omega_+ - \bar\omega_-)/2$（自动抵消陀螺仪零偏）；在 A 后 `(-R,0)` / B 前 `(+R,0)` 坐标系下，平行度误差为：
+     $$\hat d \approx -\frac{R\,\omega_{\text{odd}}}{u}\quad(\text{rad})$$
+   - 按 70% 步长反方向微调两零点（注意：使用 `tools/sentry_tune_analyze.py swerve --speed-mps` 前须确认其模块前后几何与 `--steer-ccw-sign` 符号已对齐 A 后 B 前）。
 2. **开启边转边走**
    - 纯平移和纯小陀螺完全平稳后，再把 `g_swerve_sentry.enable_spin_translate_mix` 改为 `true`，按实车手感微调 `spin_translate_scale`（初始 `0.55`）与 `spin_drive_rpm`（初始 `2500`）。
 3. **装上 Odin One 后**
