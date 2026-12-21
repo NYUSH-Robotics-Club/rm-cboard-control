@@ -1006,8 +1006,10 @@ static void process_gimbal_cmd(const MsgEvent *ev, void *user) {
            * 共用后面的pitch PID/阻尼/绝对限位；模式退出从实际位置接管。 */
           if (use_vision_target && (!s_pitch_vision_active ||
               s_pitch_vision_frame != s_last_cmd.vision_frame)) {
+            const PitchControlConfig *cfg = pitch->config ? pitch->config->pitch_control : NULL;
+            float ratio = cfg && cfg->pitch_linkage_ratio > 0.0f ? cfg->pitch_linkage_ratio : 1.0f;
             pitch->angle_target = (float)pitch->angle_raw +
-                s_last_cmd.vision_pitch_err_rad * (YAW_ENCODER_TICKS / (2.0f * (float)M_PI));
+                s_last_cmd.vision_pitch_err_rad * (YAW_ENCODER_TICKS / (2.0f * (float)M_PI)) / ratio;
             s_pitch_vision_frame = s_last_cmd.vision_frame;
           } else if (!use_vision_target && s_pitch_vision_active) {
             pitch->angle_target = (float)pitch->angle_raw;

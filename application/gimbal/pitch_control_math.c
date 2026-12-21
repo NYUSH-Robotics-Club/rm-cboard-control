@@ -5,6 +5,7 @@ bool PitchControl_ConfigValid(const PitchControlConfig *c) {
   if (!c || !isfinite(c->manual_rate_deg_s) || c->manual_rate_deg_s <= 0 ||
       !isfinite(c->manual_stick_gain) || c->manual_stick_gain <= 0 ||
       !isfinite(c->velocity_damping_gain) || c->velocity_damping_gain < 0 ||
+      !isfinite(c->pitch_linkage_ratio) || c->pitch_linkage_ratio < 0.0f ||
       !isfinite(c->load_gain) || c->load_gain < 0 || c->load_gain > 1 ||
       !isfinite(c->load_output_max) || c->load_output_max < 0) return false;
   if (c->load_gain == 0 || c->load_output_max == 0) return true;

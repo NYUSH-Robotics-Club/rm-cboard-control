@@ -55,6 +55,21 @@ PATH="$HOME/.local/opt/rm-firmware/openocd-0.12.0-7/xpack-openocd-0.12.0-7/bin:$
 4. **标定驱动轮方向**：沿刚刚摆好的 B→A 正方向手滚两轮，看 `0x201`/`0x202` 的 `speed_rpm` 符号；若为负，把对应电机的 `.direction` 设为 `-1`（注意：舵向 6020 的 `.direction` 必须保持 `+1`，极性只由 `steer_ccw_sign` 控制）。
 5. **标定大 Yaw 零点与方向**：把大 Yaw 转到与底盘 `+X`（B→A）同向，记录 `0x207` 写入 `SENTRY_YAW_FORWARD`；俯视逆时针转大 Yaw，看编码器增减确定 `s_chassis_follow.yaw_ccw_sign`。
 
+#### 离线分析
+
+在仓库根目录录制，每个动作单独保存，按 Ctrl+C 结束。`--duration 0` 配合 `--json` 才会逐行输出。
+往返测试只截取等速直行的稳态段，`--speed-mps` 填实测速度大小。工具对每个文件的有效陀螺仪样本取均值，不自动截取稳态段。
+
+```bash
+python3 tools/can_calibrate.py --robot sentry_swerve --with-imu --mode watch --duration 0 --json > sweep.jsonl
+python3 tools/sentry_tune_analyze.py limits --input sweep.jsonl --bus 2 --id 0x206 --margin-deg 5
+python3 tools/sentry_tune_analyze.py swerve --input forward.jsonl --reverse reverse.jsonl --speed-mps 0.25
+python3 tools/sentry_tune_analyze.py pitch-load --csv hover.csv
+```
+
+静止零点取 `circular_mean_ticks`。慢速扫动时相邻采样转角应小于半圈，跨零行程看展开值。
+软限位按最小值、中点、最大值排列，行程不足时返回 `null`。跨零的原始端点不能直接填入要求下限小于上限的 Pitch 配置。
+
 ### 第 2 步：架空闭环验证（安全验证舵向与驱动 PID）
 1. 遥控拨杆下位解锁 CAN 后，轻推摇杆：
    - 观察 `g_sentry_monitor.align_state` 从 `1` 跳到 `2`（两舵轮 10 周期稳在 100 ticks 内，无震荡）。
@@ -66,7 +81,7 @@ PATH="$HOME/.local/opt/rm-firmware/openocd-0.12.0-7/xpack-openocd-0.12.0-7/bin:$
    - 保持大/小 Yaw 相对底盘静止，以低速（`0.2~0.3 m/s`）沿 `+X` 前进、再沿 `-X` 后退，记录 `can_calibrate.py --with-imu --json` 中的稳态 `gyro_z_deg_s`。
    - 计算奇对称角速度 $\omega_{\text{odd}} = (\bar\omega_+ - \bar\omega_-)/2$（自动抵消陀螺仪零偏），得平行度误差：
      $$\hat d \approx \frac{R\,\omega_{\text{odd}}}{u}\quad(\text{rad})$$
-   - 按 70% 步长反方向微调两零点：$Z_A \leftarrow Z_A - s K \hat d$、$Z_B \leftarrow Z_B + s K \hat d$（$K = 8192 / 2\pi$，单次上限 1°），1~2 轮即可把两轮平行度压到 `< 0.25°`。
+   - 按 70% 步长反方向微调两零点：$Z_A \leftarrow Z_A - 0.7 s K \hat d$、$Z_B \leftarrow Z_B + 0.7 s K \hat d$（$K = 8192 / 2\pi$，单次上限 1°），1~2 轮即可把两轮平行度压到 `< 0.25°`。
 2. **开启边转边走**
    - 纯平移和纯小陀螺完全平稳后，再把 `g_swerve_sentry.enable_spin_translate_mix` 改为 `true`，按实车手感微调 `spin_translate_scale`（初始 `0.55`）与 `spin_drive_rpm`（初始 `2500`）。
 3. **装上 Odin One 后**
@@ -131,20 +146,20 @@ PATH="$HOME/.local/opt/rm-firmware/openocd-0.12.0-7/xpack-openocd-0.12.0-7/bin:$
    - 轻推摇杆确认上下限位保护生效、不撞机械止挡、不抖动。
 3. **第 3 步：5 点静态悬停电压法拟合重力/连杆负载补偿（核心！）**
    - 打开 `tools/gimbal_monitor.py`，把 Pitch 依次停在均匀分布的 **5 个角度**（例如俯角下限+5°、-10°、水平 0°、+15°、仰角上限-5°），每个点静止稳住 2 秒，记录稳态编码器 `q_k` 和稳态输出电压 `u_k`（`pitch_command_raw`）。
-   - 做一次线性最小二乘拟合（以中位 $q_{\text{ref}}$ 为参考）：
+   - 用 `pitch-load --points q1:u1 q2:u2 ...` 或上面的 CSV 命令进行线性最小二乘拟合。CSV 直接使用控制有效、实际速度绝对值小于 1 RPM 的电压样本，参考位置取样本均值。
      $$u(q) \approx b + k \cdot (q - q_{\text{ref}})$$
    - 填进 `sentry_swerve.c` 的 `s_pitch_control`：
      - `load_reference_ticks = q_ref`
      - `load_bias = b`
      - `load_slope_per_tick = k`
-     - `load_min_ticks = SENTRY_PITCH_MIN`、`load_max_ticks = SENTRY_PITCH_MAX`
+     - `load_min_ticks`、`load_max_ticks` 取拟合样本的最小和最大编码值
      - `load_output_max = 1.2 * max(|u_k|)`（限幅保护）
      - **`load_gain` 从 `0.5` 起步试车 -> 确认方向完全正确（撤掉大部分积分负担而非反推）-> 再提到 `0.85 ~ 0.95`！**（保留 5%~15% 给内环小积分兜底，防止过补偿漂移。）
    - 若 5 点数据呈现出明显弯曲（残差 > 400 电压刻度），再把主项留给 `load_bias`/`load_slope_per_tick`，并用少量 `gravity_compensation` 补二次曲率即可。
 4. **第 4 步：精调 Pitch 动态手感与抗抖动**
    - 加上重力前馈后，Pitch 上下对称性会立刻变好：此时把内环 `pid_inner.ki` 调小（只做微弱残差兜底，避免换向积分饱和），逐步提高 `pid_inner.kp` 和 `pid_outer.kp` 直到俯仰跟手、指哪停哪；若停住时有微颤，增大 `velocity_damping_gain`（如 `0.6 -> 1.0`）。
 5. **第 5 步：视觉自瞄阶段的四连杆精确映射**
-   - 当开启视觉自瞄下发 `vision_pitch_err_rad`（枪管仰角误差）时，因四连杆传动比 $d\theta/d\alpha \approx 1.195$（且随角度变化），将视觉误差除以当地雅可比 $d\theta/d\alpha(\alpha)$ 再转为电机编码器增量（当前在水平附近可直接按 `/ 1.195f` 近似，大仰俯角再查表/闭式解 `75/36/70/30 mm` 方程）。
+   - 当前哨兵将 `vision_pitch_err_rad` 除以 `s_pitch_control.pitch_linkage_ratio = 1.195f` 再转换为电机刻度，只近似水平附近的传动比。大仰俯角需另行标定。手动摇杆和绝对限位仍使用电机侧单位。
 
 ---
 

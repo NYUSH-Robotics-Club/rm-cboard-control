@@ -89,6 +89,7 @@ static const PitchControlConfig s_pitch_control = {
     .manual_rate_deg_s = 180.0f,
     .manual_stick_gain = 1.0f,
     .velocity_damping_gain = 0.6f,
+    .pitch_linkage_ratio = 1.195f, /* 四连杆在水平附近的局部传动比。 */
 };
 
 /* 哨兵保留原模式限速；旧70刻度按200Hz参考换算为度/秒，不代表已实测周期。 */

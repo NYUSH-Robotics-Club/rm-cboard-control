@@ -166,6 +166,7 @@ typedef struct {
     float load_max_ticks;
     float load_gain;               /* 拟合补偿启用比例[0,1]；0关闭。 */
     float load_output_max;         /* 补偿绝对限幅，电压指令刻度；0关闭。 */
+    float pitch_linkage_ratio;     /* 视觉增量换算：枪管角度/电机角度，0 表示直驱 1:1。 */
 } PitchControlConfig;
 
 /* 仅由云台应用在速度PID之后叠加，不改变PID算法或电调模式。 */

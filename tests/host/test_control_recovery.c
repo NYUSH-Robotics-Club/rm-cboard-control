@@ -580,6 +580,7 @@ static void test_vision_targets(YawControlConfig *cfg) {
    .vision_yaw_err_rad=.1f,.vision_pitch_err_rad=.1f,
    .yaw_rate=-1,.pitch_rate=-1};
  const float delta=.1f*8192.0f/(2.0f*(float)M_PI);
+ assert(pitch->config->pitch_control->pitch_linkage_ratio == 0.0f);
  feedforward_step(cmd);
  assert(fabsf(yaw->angle_target-(4000+delta))<.01f);
  assert(fabsf(pitch->angle_target-(1971+delta))<.01f);
@@ -739,6 +740,10 @@ static void test_dual_yaw(void) {
   assert(outputs[6] == 0 && minor->pid_inner.iout == 0);
  }
  assert(outputs[5] > 0 && g_gimbal_monitor.yaw.motor_id == 5);
+ sentry_step((GimbalCmd){.enabled=true, .vision_valid=true, .vision_frame=1,
+                         .vision_pitch_err_rad=.1f}, false);
+ const float delta = .1f * 8192.0f / (2.0f * (float)M_PI) / 1.195f;
+ assert(fabsf(motors[7].angle_target - (3412.0f + delta)) < .01f);
  sentry_step((GimbalCmd){0}, false);
  assert_gimbal_stopped();
 
