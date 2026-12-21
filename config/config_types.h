@@ -44,6 +44,16 @@ typedef struct {
     int8_t yaw_ccw_sign;        /* +1：编码增大为俯视左转；-1：编码减小为左转。 */
 } ChassisFollowConfig;
 
+typedef struct {
+    bool enabled;                /* 关闭时大 yaw 独立控制，小 yaw 保持零输出。 */
+    uint16_t minor_center_ticks; /* 机械中位，0..8191。 */
+    float minor_half_range_deg;  /* 中位两侧对称软限位，(0, 95] 度。 */
+    int8_t minor_ccw_sign;       /* 俯视逆时针方向的编码增量符号。 */
+    float follow_deadband_deg;
+    float follow_kp_rpm_per_deg;
+    float follow_max_rpm;
+} DualYawConfig;
+
 /**
  * @brief CAN channel enumeration
  */
@@ -108,7 +118,8 @@ typedef enum {
     MOTOR_ROLE_GIMBAL_YAW,         // Gimbal yaw axis
     MOTOR_ROLE_GIMBAL_PITCH,       // Gimbal pitch axis
     MOTOR_ROLE_SHOOTER_FEED,       // Shooter feed/turntable motor
-    MOTOR_ROLE_SHOOTER_FRICTION    // Shooter friction wheel motor
+    MOTOR_ROLE_SHOOTER_FRICTION,   // Shooter friction wheel motor
+    MOTOR_ROLE_GIMBAL_YAW_MINOR    // Limited-travel yaw above the turret
 } MotorRole_e;
 
 /**
@@ -171,7 +182,7 @@ typedef struct {
 typedef struct {
     // Basic identification
     uint8_t motor_id;              // Logical motor ID (0-15)
-    uint8_t offline_alarm_id;      /* 红灯次数1..16，填写已确认硬件ID；0表示尚未配置报码。 */
+    uint8_t offline_alarm_id;      /* 红灯次数1..16，由车型指定；0表示尚未配置报码。 */
     MotorVendor_e vendor;          // CAN protocol/vendor adapter
     MotorType_e type;              // Motor type
     MotorRole_e role;              // Functional role
@@ -301,6 +312,7 @@ typedef struct {
     const ChassisFollowConfig *chassis_follow; /* NULL保留该车型原有模式换算。 */
     const SwerveChassisConfig *swerve;
     const NavBridgeConfig *nav_bridge;
+    const DualYawConfig *dual_yaw;
 } RobotConfig_t;
 
 #endif // CONFIG_TYPES_H

@@ -52,13 +52,14 @@ common_flags="-std=c11 -Wall -Wextra -Werror"
   "$repo_root/application/shoot/shooter_controller.c" \
   "$repo_root/modules/algorithm/pid.c" "$repo_root/modules/message_center/message_center.c" \
   "$repo_root/bsp/critical/bsp_critical.c" "$repo_root/config/robots/infantry_standard.c" \
-  "$repo_root/tests/host/test_control_recovery.c" -lm -o "$test_build/test_control_recovery"
+  "$repo_root/config/robots/sentry_swerve.c" "$repo_root/tests/host/test_control_recovery.c" -lm -o "$test_build/test_control_recovery"
 
 "$cc" $common_flags -I"$repo_root/application/gimbal" \
   "$repo_root/application/gimbal/yaw_reference.c" "$repo_root/tests/host/test_yaw_reference.c" \
   -lm -o "$test_build/test_yaw_reference"
 "$test_build/test_yaw_reference"
 "$test_build/test_control_recovery"
+"$test_build/test_control_recovery" sentry
 
 "$cc" $common_flags -Wno-unused-parameter \
   -DROBOT_TYPE_infantry_standard -I"$repo_root/config" -I"$repo_root/config/robots" \

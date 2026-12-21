@@ -38,6 +38,17 @@ static float normalize_angle_180(float angle_deg) {
     return angle_deg;
 }
 
+/* 仅 DJI GM6020 提供此处需要的单圈刻度和转子 RPM。 */
+static bool yaw_snapshot(MotorRole_e role, MotorSnapshot *snapshot) {
+    uint8_t ids[2];
+    if (MotorService_FindByRole(role, ids, 2U) != 1U) return false;
+    const MotorConfig_t *motor = MotorService_GetConfig(ids[0]);
+    return motor && motor->vendor == MOTOR_VENDOR_DJI && motor->type == MOTOR_TYPE_GM6020 &&
+        MotorService_GetSnapshot(ids[0], snapshot) == ROBOT_STATUS_OK &&
+        snapshot->initialized && snapshot->feedback_valid &&
+        isfinite(snapshot->position) && snapshot->position >= 0.0f && snapshot->position < 8192.0f;
+}
+
 static void update_yaw_heading(void) {
     const RobotConfig_t *robot = RobotConfig_Get();
     const ChassisFollowConfig *follow = robot ? robot->chassis_follow : NULL;
@@ -47,26 +58,32 @@ static void update_yaw_heading(void) {
     if (!follow || follow->yaw_forward_ticks >= 8192U ||
         (follow->yaw_ccw_sign != 1 && follow->yaw_ccw_sign != -1)) return;
 
-    uint8_t ids[2];
-    if (MotorService_FindByRole(MOTOR_ROLE_GIMBAL_YAW, ids, 2U) != 1U) return;
-    const MotorConfig_t *motor = MotorService_GetConfig(ids[0]);
-    /* 此安装标定只支持已知的DJI GM6020单圈刻度，其他协议单位不能套用。 */
-    if (!motor || motor->vendor != MOTOR_VENDOR_DJI || motor->type != MOTOR_TYPE_GM6020)
-        return;
     MotorSnapshot snapshot;
-    if (MotorService_GetSnapshot(ids[0], &snapshot) != ROBOT_STATUS_OK ||
-        !snapshot.initialized || !snapshot.feedback_valid ||
-        !isfinite(snapshot.position) || snapshot.position < 0.0f ||
-        snapshot.position >= 8192.0f) return;
-
+    if (!yaw_snapshot(MOTOR_ROLE_GIMBAL_YAW, &snapshot)) return;
     float ticks = snapshot.position - (float)follow->yaw_forward_ticks;
     if (ticks > 4096.0f) ticks -= 8192.0f;
     if (ticks < -4096.0f) ticks += 8192.0f;
     s_input.yaw_relative_deg = ticks * (360.0f / 8192.0f) * follow->yaw_ccw_sign;
     s_input.yaw_feedback_ms = snapshot.feedback_timestamp_ms;
-    s_input.yaw_heading_valid = true;
     s_input.yaw_speed_rpm = snapshot.speed;
     s_input.yaw_speed_ccw_sign = follow->yaw_ccw_sign;
+    const DualYawConfig *dy = robot->dual_yaw;
+    if (dy && dy->enabled) {
+        MotorSnapshot minor;
+        if (dy->minor_center_ticks >= 8192U ||
+            (dy->minor_ccw_sign != 1 && dy->minor_ccw_sign != -1) ||
+            !isfinite(snapshot.speed) || !yaw_snapshot(MOTOR_ROLE_GIMBAL_YAW_MINOR, &minor) ||
+            !isfinite(minor.speed)) return;
+        float offset = remainderf(minor.position - dy->minor_center_ticks, 8192.0f);
+        s_input.yaw_relative_deg = normalize_angle_180(s_input.yaw_relative_deg +
+            offset * (360.0f / 8192.0f) * dy->minor_ccw_sign);
+        /* 合成航向的有效期取决于较旧的反馈，毫秒计数可回绕。 */
+        if ((int32_t)(minor.feedback_timestamp_ms - snapshot.feedback_timestamp_ms) < 0)
+            s_input.yaw_feedback_ms = minor.feedback_timestamp_ms;
+        s_input.yaw_speed_rpm = snapshot.speed * follow->yaw_ccw_sign + minor.speed * dy->minor_ccw_sign;
+        s_input.yaw_speed_ccw_sign = 1;
+    }
+    s_input.yaw_heading_valid = true;
     s_input.yaw_speed_valid = true;
 }
 
@@ -136,8 +153,9 @@ enum {
 
 /* Only a fresh SX with armed outputs reaches this point. Without a live RC
  * the router has already replaced stale switches and sticks with neutral. */
-static void apply_navigation(const NavBridgeConfig *nav, const SentryBridgeCommand *cmd,
+static void apply_navigation(const RobotConfig_t *robot, const SentryBridgeCommand *cmd,
                              const CommandRouterInput *input, uint32_t now_ms) {
+    const NavBridgeConfig *nav = robot->nav_bridge;
     const RemoteChannels *rc = &input->remote.rc;
     uint8_t flags = cmd->control_flags;
     bool manual_chassis = rc->ch[2] < -3 || rc->ch[2] > 3 ||
@@ -170,7 +188,9 @@ static void apply_navigation(const NavBridgeConfig *nav, const SentryBridgeComma
         !isfinite(rate) || fabsf(rate) > nav->max_scan_yaw_rate_deg_s) return;
 
     uint8_t ids[2];
-    if (MotorService_FindByRole(MOTOR_ROLE_GIMBAL_YAW, ids, 2U) != 1U) return;
+    MotorRole_e role = robot->dual_yaw && robot->dual_yaw->enabled ?
+        MOTOR_ROLE_GIMBAL_YAW_MINOR : MOTOR_ROLE_GIMBAL_YAW;
+    if (MotorService_FindByRole(role, ids, 2U) != 1U) return;
     const MotorConfig_t *yaw = MotorService_GetConfig(ids[0]);
     const YawControlConfig *cfg = yaw ? yaw->yaw_control : NULL;
     if (!cfg || cfg->manual_rate_deg_s <= 0 || cfg->manual_stick_gain <= 0) return;
@@ -264,7 +284,7 @@ void CmdController_Task(uint32_t current_tick) {
     }
 
     if (sentry_online && route_input.remote_online) {
-        apply_navigation(nav, &sentry_command, &route_input, current_tick);
+        apply_navigation(robot, &sentry_command, &route_input, current_tick);
     }
 
     if (nav && nav->enabled) {

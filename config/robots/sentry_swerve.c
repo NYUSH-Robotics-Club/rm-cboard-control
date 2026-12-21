@@ -1,39 +1,51 @@
 /* 双舵轮哨兵。硬件ID决定总线地址，逻辑ID用于控制器与模块配对。 */
 #include "sentry_swerve.h"
 
-#define SENTRY_DRIVE_A_ID 4U
-#define SENTRY_DRIVE_B_ID 3U
-#define SENTRY_STEER_A_ID 5U
-#define SENTRY_STEER_B_ID 6U
-#define SENTRY_YAW_ID 7U
-#define SENTRY_PITCH_ID 5U
-#define SENTRY_FRICTION_L_ID 1U
-#define SENTRY_FRICTION_R_ID 2U
+#define SENTRY_DRIVE_A_ID 1U
+#define SENTRY_DRIVE_B_ID 2U
+#define SENTRY_STEER_A_ID 1U
+#define SENTRY_STEER_B_ID 2U
+#define SENTRY_BIG_YAW_ID 3U
+#define SENTRY_SMALL_YAW_ID 1U
+#define SENTRY_PITCH_ID 2U
+#define SENTRY_FRICTION_R_ID 1U
+#define SENTRY_FRICTION_L_ID 2U
 #define SENTRY_LOADER_ID 3U
 
 #define SENTRY_STEER_A_ZERO 1084.0f
 #define SENTRY_STEER_B_ZERO 6530.0f
 #define SENTRY_YAW_FORWARD 5736U
+#define SENTRY_SMALL_YAW_CENTER 4096U /* 占位，手动标定中位与两端行程后才能启用。 */
 #define SENTRY_PITCH_ZERO 3412.0f
 #define SENTRY_PITCH_MIN 2775.0f
 #define SENTRY_PITCH_MAX 3981.0f
 
 #define DJI_ADDRESS(bus, hw) \
     .vendor = MOTOR_VENDOR_DJI, .control_mode = MOTOR_CONTROL_APPLICATION, \
-    .can_channel = (bus), .offline_alarm_id = (hw), .tx_slot = ((hw) - 1U) % 4U, \
+    .can_channel = (bus), .tx_slot = ((hw) - 1U) % 4U, \
     .tx_command_ttl_ms = 20U, .tx_abort_timeout_ms = 20U
 #define DJI_M(bus, hw) \
-    DJI_ADDRESS(bus, hw), .can_rx_id = 0x200U + (hw), \
+    DJI_ADDRESS(bus, hw), .offline_alarm_id = (hw), .can_rx_id = 0x200U + (hw), \
     .can_tx_id = (hw) <= 4U ? 0x200U : 0x1FFU
 #define DJI_GM(bus, hw, mode) \
     DJI_ADDRESS(bus, hw), .type = MOTOR_TYPE_GM6020, .can_rx_id = 0x204U + (hw), \
-    .protocol.dji.gm6020_mode = (mode), \
+    .offline_alarm_id = 4U + (hw), .protocol.dji.gm6020_mode = (mode), \
     .can_tx_id = (mode) == GM6020_COMMAND_VOLTAGE ? \
         ((hw) <= 4U ? 0x1FFU : 0x2FFU) : ((hw) <= 4U ? 0x1FEU : 0x2FEU)
 
 static const ChassisFollowConfig s_chassis_follow = {
     .yaw_forward_ticks = SENTRY_YAW_FORWARD,
     .yaw_ccw_sign = 1, /* 装车后复核车头零位和编码方向。 */
+};
+
+static const DualYawConfig s_dual_yaw = {
+    .enabled = false,
+    .minor_center_ticks = SENTRY_SMALL_YAW_CENTER,
+    .minor_half_range_deg = 80.0f,
+    .minor_ccw_sign = 1,
+    .follow_deadband_deg = 3.0f,
+    .follow_kp_rpm_per_deg = 0.5f,
+    .follow_max_rpm = 80.0f
 };
 
 static const NavBridgeConfig s_nav_bridge = {
@@ -64,8 +76,8 @@ static const SwerveChassisConfig g_swerve_sentry = {
     .enable_spin_translate_mix = false,
     .spin_translate_scale = 0.55f,
     .modules = {
-        {4U, 5U, SENTRY_STEER_A_ZERO, 2048.0f, 1.0f},
-        {3U, 6U, SENTRY_STEER_B_ZERO, -2048.0f, 1.0f}
+        {1U, 3U, SENTRY_STEER_A_ZERO, 2048.0f, 1.0f},
+        {2U, 4U, SENTRY_STEER_B_ZERO, -2048.0f, 1.0f}
     }
 };
 
@@ -101,7 +113,7 @@ static const YawControlConfig s_yaw_control = {
 static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
     {
         DJI_M(CAN_CHANNEL_1, SENTRY_DRIVE_A_ID),
-        .motor_id = 4, .direction = 1,
+        .motor_id = 1, .direction = 1,
         .type = MOTOR_TYPE_M3508, .role = MOTOR_ROLE_CHASSIS_DRIVE,
         .limits.m3508.speed_limit = 3000.0f,
         .pid_outer = {10.0f, 0.0f, 0.0f, 12000.0f, 3000.0f},
@@ -109,7 +121,7 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
     },
     {
         DJI_M(CAN_CHANNEL_1, SENTRY_DRIVE_B_ID),
-        .motor_id = 3, .direction = 1,
+        .motor_id = 2, .direction = 1,
         .type = MOTOR_TYPE_M3508, .role = MOTOR_ROLE_CHASSIS_DRIVE,
         .limits.m3508.speed_limit = 3000.0f,
         .pid_outer = {10.0f, 0.0f, 0.0f, 12000.0f, 3000.0f},
@@ -117,22 +129,30 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
     },
     {
         DJI_GM(CAN_CHANNEL_1, SENTRY_STEER_A_ID, GM6020_COMMAND_VOLTAGE),
-        .motor_id = 5, .direction = 1, .role = MOTOR_ROLE_CHASSIS_STEER,
+        .motor_id = 3, .direction = 1, .role = MOTOR_ROLE_CHASSIS_STEER,
         .limits.gm6020 = {.angle_max = 8191.0f, .initial_angle = SENTRY_STEER_A_ZERO},
         .pid_outer = {0.11f, 0.0016f, 0.0f, 108.3f, 86.7f},
         .pid_inner = {180.0f, 30.0f, 0.0f, 10000.0f, 3000.0f}
     },
     {
         DJI_GM(CAN_CHANNEL_1, SENTRY_STEER_B_ID, GM6020_COMMAND_VOLTAGE),
-        .motor_id = 6, .direction = 1, .role = MOTOR_ROLE_CHASSIS_STEER,
+        .motor_id = 4, .direction = 1, .role = MOTOR_ROLE_CHASSIS_STEER,
         .limits.gm6020 = {.angle_max = 8191.0f, .initial_angle = SENTRY_STEER_B_ZERO},
         .pid_outer = {0.11f, 0.0016f, 0.0f, 108.3f, 86.7f},
         .pid_inner = {180.0f, 30.0f, 0.0f, 10000.0f, 3000.0f}
     },
     {
-        DJI_GM(CAN_CHANNEL_1, SENTRY_YAW_ID, GM6020_COMMAND_VOLTAGE),
+        DJI_GM(CAN_CHANNEL_1, SENTRY_BIG_YAW_ID, GM6020_COMMAND_VOLTAGE),
         /* yaw 使用原生编码闭环，车头零位与方向由 s_chassis_follow 标定。 */
-        .motor_id = 7, .direction = 1, .role = MOTOR_ROLE_GIMBAL_YAW,
+        .motor_id = 5, .direction = 1, .role = MOTOR_ROLE_GIMBAL_YAW,
+        .limits.gm6020 = {.angle_max = 8191.0f, .initial_angle = -1.0f},
+        .yaw_control = &s_yaw_control,
+        .pid_outer = {0.066f, 0.0f, 0.0f, 50.0f, 0.0f},
+        .pid_inner = {180.0f, 5.0f, 0.0f, 10000.0f, 2000.0f}
+    },
+    {
+        DJI_GM(CAN_CHANNEL_2, SENTRY_SMALL_YAW_ID, GM6020_COMMAND_VOLTAGE),
+        .motor_id = 6, .direction = 1, .role = MOTOR_ROLE_GIMBAL_YAW_MINOR,
         .limits.gm6020 = {.angle_max = 8191.0f, .initial_angle = -1.0f},
         .yaw_control = &s_yaw_control,
         .pid_outer = {0.066f, 0.0f, 0.0f, 50.0f, 0.0f},
@@ -140,7 +160,7 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
     },
     {
         DJI_GM(CAN_CHANNEL_2, SENTRY_PITCH_ID, GM6020_COMMAND_VOLTAGE),
-        .motor_id = 8, .direction = -1, .role = MOTOR_ROLE_GIMBAL_PITCH,
+        .motor_id = 7, .direction = -1, .role = MOTOR_ROLE_GIMBAL_PITCH,
         .limits.gm6020 = {
             .angle_min = SENTRY_PITCH_MIN, .angle_max = SENTRY_PITCH_MAX,
             .initial_angle = SENTRY_PITCH_ZERO, .gravity_zero_angle = SENTRY_PITCH_ZERO
@@ -149,10 +169,10 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
         .pid_outer = {0.11f, 0.0f, 0.0f, 30.0f, 0.0f},
         .pid_inner = {180.0f, 0.0f, 0.0f, 10000.0f, 0.0f}
     },
-    /* 发射控制器直接指定摩擦轮和拨弹的目标转速符号，三台电机仅使用速度外环。 */
+    /* 发射控制器按发现顺序给定负、正转速，左轮必须排在右轮前。 */
     {
         DJI_M(CAN_CHANNEL_2, SENTRY_FRICTION_L_ID),
-        .motor_id = 1, .direction = 1,
+        .motor_id = 9, .direction = -1,
         .type = MOTOR_TYPE_M3508, .role = MOTOR_ROLE_SHOOTER_FRICTION,
         .limits.m3508.speed_limit = 10000.0f,
         .pid_outer = {7.3f, 0.8f, 0.08f, 12000.0f, 20000.0f},
@@ -160,7 +180,7 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
     },
     {
         DJI_M(CAN_CHANNEL_2, SENTRY_FRICTION_R_ID),
-        .motor_id = 2, .direction = 1,
+        .motor_id = 8, .direction = 1,
         .type = MOTOR_TYPE_M3508, .role = MOTOR_ROLE_SHOOTER_FRICTION,
         .limits.m3508.speed_limit = 10000.0f,
         .pid_outer = {7.3f, 0.8f, 0.08f, 12000.0f, 20000.0f},
@@ -168,7 +188,7 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
     },
     {
         DJI_M(CAN_CHANNEL_2, SENTRY_LOADER_ID),
-        .motor_id = 9, .direction = 1,
+        .motor_id = 10, .direction = 1,
         .type = MOTOR_TYPE_M2006, .role = MOTOR_ROLE_SHOOTER_FEED,
         .limits.m3508.speed_limit = 10000.0f,
         .pid_outer = {10.0f, 1.0f, 0.0f, 5000.0f, 5000.0f},
@@ -180,12 +200,13 @@ const RobotConfig_t g_robot_config_sentry_swerve = {
     .name = "Sentry Swerve Standard",
     .chassis_type = CHASSIS_TYPE_SWERVE,
     .chassis_motor_count = 4,
-    .gimbal_motor_count = 2,
+    .gimbal_motor_count = 3,
     .shooter_motor_count = 3,
     .motor_configs = g_motor_configs_sentry_swerve,
     .total_motor_count = sizeof(g_motor_configs_sentry_swerve) / sizeof(MotorConfig_t),
     .enable_imu_calibration = 1,
     .chassis_follow = &s_chassis_follow,
     .swerve = &g_swerve_sentry,
-    .nav_bridge = &s_nav_bridge
+    .nav_bridge = &s_nav_bridge,
+    .dual_yaw = &s_dual_yaw
 };

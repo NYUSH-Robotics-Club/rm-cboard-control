@@ -7,6 +7,8 @@
 #include "motor_service.h"
 #include "message_center.h"
 #include "infantry_standard.h"
+#include "sentry_swerve.h"
+#include "robot_config.h"
 #include "logger.h"
 #include <assert.h>
 #include <float.h>
@@ -14,6 +16,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+static RobotConfig_t robot;
+const RobotConfig_t *RobotConfig_Get(void) { return &robot; }
 static uint32_t now_ms;
 static MotorContext_t motors[16];
 static int16_t outputs[16];
@@ -21,7 +25,7 @@ static float setpoints[16];
 static bool can_armed = true;
 static RobotStatus monitor_command_status = ROBOT_STATUS_OK;
 MotorCommandUnit MotorService_GetCommandUnit(uint8_t id) {
- return id == 5 ? MOTOR_COMMAND_UNIT_CURRENT_COUNTS : MOTOR_COMMAND_UNIT_VOLTAGE_COUNTS;
+ return id == 5 && !robot.dual_yaw ? MOTOR_COMMAND_UNIT_CURRENT_COUNTS : MOTOR_COMMAND_UNIT_VOLTAGE_COUNTS;
 }
 bool BspCan_OutputsArmed(void) { return can_armed; }
 void ShooterApp_Init(void);
@@ -32,19 +36,20 @@ void Logger_Log(LogTag_t t,LogLevel_t l,const char *f,...){(void)t;(void)l;(void
 void Logger_CSV(LogTag_t t,const char *f,...){(void)t;(void)f;}
 void USB_CDC_Printf(const char *f,...){(void)f;}
 const MotorConfig_t *MotorService_GetConfig(uint8_t id){
- const RobotConfig_t *r=&g_robot_config_infantry_standard;
+ const RobotConfig_t *r=RobotConfig_Get();
  for(uint8_t i=0;i<r->total_motor_count;i++)if(r->motor_configs[i].motor_id==id)return &r->motor_configs[i];
  return NULL;
 }
 uint8_t MotorService_FindByRole(MotorRole_e role,uint8_t *ids,uint8_t cap){
  uint8_t count=0;
- for(uint8_t id=1;id<10&&count<cap;id++)if(MotorService_GetConfig(id)->role==role)ids[count++]=id;
+ for(uint8_t i=0;i<robot.total_motor_count && count<cap;i++)
+  if(robot.motor_configs[i].role==role)ids[count++]=robot.motor_configs[i].motor_id;
  return count;
 }
 MotorContext_t *MotorDriver_GetContext(uint8_t id){return id<16?&motors[id]:NULL;}
 /* 使用当前车型的 yaw 电流刻度上限，避免调参后仍只验证旧的限流值。 */
 int16_t MotorDriver_GetCommandLimit(uint8_t id){
- return id==5?MotorService_GetConfig(id)->protocol.dji.command_limit:25000;
+ return id==5 && !robot.dual_yaw ? MotorService_GetConfig(id)->protocol.dji.command_limit:25000;
 }
 RobotStatus MotorService_CommandCurrent(uint8_t id,int16_t value){assert(id<16);outputs[id]=value;return monitor_command_status;}
 RobotStatus MotorService_CommandConfigured(uint8_t id,float target,int16_t value){setpoints[id]=target;return MotorService_CommandCurrent(id,value);}
@@ -692,11 +697,131 @@ static void test_manual_yaw_quick_stop(YawControlConfig *cfg) {
  puts("manual yaw quick stop: PASS (release braking, settled hold, fresh re-command)");
 }
 
-int main(void){
+static void sentry_step(GimbalCmd cmd, bool minor_online) {
+ now_ms += 4;
+ motors[5].last_feedback_time = motors[7].last_feedback_time = now_ms;
+ if (minor_online) motors[6].last_feedback_time = now_ms;
+ assert(MsgCenter_Publish(TOPIC_GIMBAL_CMD, &cmd, sizeof(cmd)) == 0);
+ MsgCenter_Dispatch();
+}
+
+static void assert_gimbal_stopped(void) {
+ for (unsigned i = 5; i <= 7; ++i) {
+  assert(outputs[i] == 0 && motors[i].pid_inner.iout == 0 && motors[i].pid_outer.output == 0);
+ }
+ assert(!g_gimbal_monitor.startup_ready);
+}
+
+static void test_dual_yaw(void) {
+ robot = g_robot_config_sentry_swerve;
+ DualYawConfig dy = *robot.dual_yaw;
+ robot.dual_yaw = &dy;
+ for (uint8_t id = 5; id <= 7; ++id) {
+  MotorContext_t *m = &motors[id];
+  const MotorConfig_t *c = MotorService_GetConfig(id);
+  m->config = c;
+  m->initialized = true;
+  m->type = c->type;
+  m->role = c->role;
+  PID_Init(&m->pid_outer, c->pid_outer.kp, 0, 0, c->pid_outer.output_max, 0);
+  PID_Init(&m->pid_inner, c->pid_inner.kp, c->pid_inner.ki, 0,
+           c->pid_inner.output_max, c->pid_inner.integral_max);
+ }
+ MotorContext_t *big = &motors[5], *minor = &motors[6];
+ motors[7].angle_raw = 3412;
+ big->angle_raw = 8100;
+ GimbalApp_Init();
+ GimbalCmd cmd = {.enabled = true, .yaw_rate = .5f};
+ for (unsigned i = 0; i < 32; ++i) {
+  outputs[6] = 123;
+  minor->pid_inner.iout = 12;
+  sentry_step(cmd, false);
+  assert(outputs[6] == 0 && minor->pid_inner.iout == 0);
+ }
+ assert(outputs[5] > 0 && g_gimbal_monitor.yaw.motor_id == 5);
+ sentry_step((GimbalCmd){0}, false);
+ assert_gimbal_stopped();
+
+ dy.enabled = true;
+ dy.minor_center_ticks = 8190;
+ minor->angle_raw = 398; /* +400 ticks from center. */
+ cmd.yaw_rate = 0;
+ sentry_step(cmd, false);
+ assert_gimbal_stopped();
+ for (unsigned i = 0; i < 26; ++i) sentry_step(cmd, true);
+ assert(g_gimbal_monitor.yaw.motor_id == 6 && g_gimbal_monitor.startup_ready);
+ assert(fabsf(big->pid_inner.target - (400 * 360.0f/8192 - 3) * .5f) < .001f);
+ assert(outputs[5] > 0);
+ /* Big yaw catches up across zero. Fixed world aim unwinds minor by exactly 400 ticks. */
+ for (unsigned i = 1; i <= 4; ++i) {
+  big->angle_raw = (8100 + 100*i) % 8192;
+  minor->angle_raw = (8190 + 400 - 100*i) % 8192;
+  sentry_step(cmd, true);
+  assert(fabsf(minor->angle_target - minor->angle_raw) < .01f);
+ }
+ assert(big->pid_inner.target == 0);
+ minor->angle_raw = 8140;
+ sentry_step(cmd, true);
+ assert(big->pid_inner.target == 0);
+ minor->angle_raw = 7990;
+ sentry_step(cmd, true);
+ assert(big->pid_inner.target < 0 && outputs[5] < 0);
+
+ /* A large vision correction saturates on either side of the wrapped center. */
+ cmd.vision_valid = true;
+ for (int sign = -1; sign <= 1; sign += 2) {
+  cmd.vision_yaw_err_rad = sign * 2.0f;
+  ++cmd.vision_frame;
+  sentry_step(cmd, true);
+  float offset = remainderf(minor->angle_target - 8190.0f, 8192.0f);
+  assert(fabsf(offset - sign * 80.0f * 8192/360) < .01f);
+ }
+ cmd = (GimbalCmd){.enabled = true, .yaw_rate_memo = 1};
+ sentry_step(cmd, true);
+ big->angle_raw += 100;
+ sentry_step(cmd, true);
+ assert(minor->angle_target == minor->angle_raw); /* IMU already includes big yaw. */
+
+ minor->angle_raw = 2047; /* 2049 ticks beyond center, just outside 80 + 10 degrees. */
+ sentry_step(cmd, true);
+ assert_gimbal_stopped();
+ minor->angle_raw = 100;
+ for (unsigned i = 0; i < 25; ++i) {
+  sentry_step(cmd, true);
+  assert_gimbal_stopped();
+ }
+ sentry_step(cmd, true);
+ assert(g_gimbal_monitor.startup_ready && outputs[5] > 0);
+ /* Loss of minor feedback stops the active group. Reverse encoder signs
+  * must also reverse the follow command and catch-up correction. */
+ minor->last_feedback_time = now_ms - 101;
+ sentry_step(cmd, false);
+ assert_gimbal_stopped();
+ dy.minor_ccw_sign = -1;
+ dy.follow_max_rpm = .5f;
+ cmd = (GimbalCmd){.enabled = true};
+ for (unsigned i = 0; i < 26; ++i) sentry_step(cmd, true);
+ assert(big->pid_inner.target == -.5f && outputs[5] < 0);
+ big->angle_raw -= 100;
+ minor->angle_raw = 0;
+ sentry_step(cmd, true);
+ assert(minor->angle_target == 0 && big->pid_inner.target == 0);
+ dy.follow_max_rpm = INFINITY;
+ sentry_step(cmd, true);
+ assert_gimbal_stopped();
+ puts("dual yaw: PASS (standalone, wrap, follow, limits, spin, recovery)");
+}
+
+int main(int argc, char **argv){
  MsgEvent queue[32];
  MsgCenter_Init(queue,32);
  assert(MsgCenter_UseLatest(TOPIC_GIMBAL_CMD,MC_LATEST_CONTROL)==0);
  assert(MsgCenter_UseLatest(TOPIC_SHOOT_CMD,MC_LATEST_CONTROL)==0);
+ if (argc == 2 && !strcmp(argv[1], "sentry")) {
+  test_dual_yaw();
+  return 0;
+ }
+ robot = g_robot_config_infantry_standard;
  for(uint8_t id=5;id<=8;id+=3){
   MotorContext_t *m=&motors[id];m->config=MotorService_GetConfig(id);m->initialized=true;
   m->type=MOTOR_TYPE_GM6020;m->role=m->config->role;m->angle_raw=id==5?5000:1900;

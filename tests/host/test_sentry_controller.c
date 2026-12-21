@@ -11,7 +11,7 @@
 #include "robot_config.h"
 
 static RobotConfig_t robot;
-static MotorConfig_t motors[9];
+static MotorConfig_t motors[10];
 static SwerveChassisConfig geometry;
 static uint32_t now;
 static bool armed;
@@ -26,14 +26,14 @@ bool BspCan_OutputsArmed(void) { return armed; }
 const RobotConfig_t *RobotConfig_Get(void) { return &robot; }
 const MotorConfig_t *MotorService_GetConfig(uint8_t id)
 {
-    for (unsigned i = 0; i < 9; ++i)
+    for (unsigned i = 0; i < robot.total_motor_count; ++i)
         if (motors[i].motor_id == id) return &motors[i];
     return NULL;
 }
-int16_t MotorDriver_GetCommandLimit(uint8_t id) { return id >= 5 ? 500 : 12000; }
+int16_t MotorDriver_GetCommandLimit(uint8_t id) { return id >= 3 ? 500 : 12000; }
 RobotStatus MotorService_CommandCurrent(uint8_t id, int16_t value)
 {
-    assert(id >= 3 && id <= 6);
+    assert(id >= 1 && id <= 4);
     output[id] = value;
     return ROBOT_STATUS_OK;
 }
@@ -58,8 +58,8 @@ static void init(void)
 static void feedback(unsigned omit, uint16_t a)
 {
     for (unsigned i = 0; i < 2; ++i) {
-        MotorFeedbackEvent d = {.id = 4-i, .tick_ms = now, .speed = 300, .current = 25};
-        GM6020FeedbackEvent s = {.id = 5+i, .angle = i ? 6530 : a, .tick_ms = now};
+        MotorFeedbackEvent d = {.id = 1+i, .tick_ms = now, .speed = 300, .current = 25};
+        GM6020FeedbackEvent s = {.id = 3+i, .angle = i ? 6530 : a, .tick_ms = now};
         if (d.id != omit) MsgCenter_Publish(TOPIC_MOTOR_FEEDBACK, &d, sizeof(d));
         if (s.id != omit) MsgCenter_Publish(TOPIC_GM6020_FEEDBACK, &s, sizeof(s));
     }
@@ -76,7 +76,7 @@ static void command(bool enabled, float vx)
 static void stopped(void)
 {
     const ChassisController *c = ChassisApp_GetController();
-    for (unsigned id = 3; id <= 6; ++id) assert(output[id] == 0);
+    for (unsigned id = 1; id <= 4; ++id) assert(output[id] == 0);
     assert(!c->running && !c->speed_pids[0].output && !c->current_pids[0].output);
     assert(!c->steer_pids[0].output && !c->steer_speed_pids[0].output);
 }
@@ -94,7 +94,7 @@ int main(void)
     assert(now == 0);
     armed = true;
     const ChassisController *c = ChassisApp_GetController();
-    for (unsigned missing = 3; missing <= 6; ++missing) {
+    for (unsigned missing = 1; missing <= 4; ++missing) {
         init();
         feedback(missing, 8000);
         command(true, 1);
@@ -103,32 +103,32 @@ int main(void)
         command(false, 1);
         stopped();
         command(true, 1);
-        assert(output[3] == 0 && output[4] == 0 && output[5] == 500);
+        assert(output[1] == 0 && output[2] == 0 && output[3] == 500);
         assert(c->steer_pids[0].target == 0);
         assert(fabsf(c->steer_pids[0].actual + 38 * 8192.0f / 360) < .01f);
         for (unsigned i = 0; i < 10; ++i) {
             feedback(0, 1084);
             command(true, 1);
-            assert(!output[3] && !output[4]);
+            assert(!output[1] && !output[2]);
         }
         command(true, 1);
-        assert(output[3] > 0 && output[4] > 0 && c->current_loop_enabled[0]);
+        assert(output[1] > 0 && output[2] > 0 && c->current_loop_enabled[0]);
         assert(g_sentry_monitor.magic == 0x53454E4DU && !(g_sentry_monitor.seq & 1U));
         assert(g_sentry_monitor.align_state == 2 && !g_sentry_monitor.drive_gated);
         /* Only module B is off target. Both drives stop before the steering slew clamp. */
-        GM6020FeedbackEvent b = {.id = 6, .angle = 5100, .tick_ms = now};
+        GM6020FeedbackEvent b = {.id = 4, .angle = 5100, .tick_ms = now};
         MsgCenter_Publish(TOPIC_GM6020_FEEDBACK, &b, sizeof(b));
         MsgCenter_Dispatch();
         command(true, 1);
-        assert(!output[3] && !output[4] && output[6] && g_sentry_monitor.drive_gated);
+        assert(!output[1] && !output[2] && output[4] && g_sentry_monitor.drive_gated);
         assert(g_sentry_monitor.steer_error_deg[1] > 45 && !c->current_pids[0].output);
         assert(!c->target_speeds[0] && !c->target_speeds[1]);
         feedback(0, 1084);
         command(true, 1);
-        assert(output[3] && output[4]);
+        assert(output[1] && output[2]);
         assert(c->current_pids[0].actual == 25 && fabsf(measured - .1f) < .001f);
         command(true, 0);
-        assert(!output[3] && !output[4] && !c->current_pids[0].output);
+        assert(!output[1] && !output[2] && !c->current_pids[0].output);
         now += 101;
         feedback(missing, 1084);
         command(true, 1);
@@ -149,13 +149,13 @@ int main(void)
     command(false, 0);
     assert(g_sentry_monitor.align_state == 0);
     for (unsigned i = 0; i < 11; ++i) command(true, 1);
-    assert(output[4] > 0);
+    assert(output[2] > 0);
     armed = false;
     command(true, 1);
     stopped();
     armed = true;
     command(true, 1);
-    assert(!output[3] && !output[4] && g_sentry_monitor.align_state == 1);
+    assert(!output[1] && !output[2] && g_sentry_monitor.align_state == 1);
     assert(motors[2].motor_id == geometry.modules[0].steer_motor_id);
     motors[2].direction = -1;
     init();

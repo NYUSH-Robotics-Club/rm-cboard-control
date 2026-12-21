@@ -36,12 +36,12 @@ bool VisionComm_GetSentryCommand(SentryBridgeCommand *command)
 }
 static ChassisFollowConfig follow;
 static RobotConfig_t robot;
-static MotorSnapshot yaw_snapshot;
+static MotorSnapshot yaw_snapshot, minor_snapshot;
 static RobotStatus yaw_status = ROBOT_STATUS_OK;
 const RobotConfig_t *RobotConfig_Get(void) { return &robot; }
 uint8_t MotorService_FindByRole(MotorRole_e role, uint8_t *ids, uint8_t count)
 {
-    assert(role == MOTOR_ROLE_GIMBAL_YAW && count >= 1);
+    assert((role == MOTOR_ROLE_GIMBAL_YAW || role == MOTOR_ROLE_GIMBAL_YAW_MINOR) && count >= 1);
     for (unsigned i = 0; i < robot.total_motor_count; ++i) {
         if (robot.motor_configs[i].role == role) {
             ids[0] = robot.motor_configs[i].motor_id;
@@ -57,7 +57,11 @@ const MotorConfig_t *MotorService_GetConfig(uint8_t id)
     return NULL;
 }
 RobotStatus MotorService_GetSnapshot(uint8_t id, MotorSnapshot *snapshot)
-{ assert(MotorService_GetConfig(id)->role == MOTOR_ROLE_GIMBAL_YAW); *snapshot = yaw_snapshot; return yaw_status; }
+{
+    *snapshot = MotorService_GetConfig(id)->role == MOTOR_ROLE_GIMBAL_YAW_MINOR ?
+        minor_snapshot : yaw_snapshot;
+    return yaw_status;
+}
 void BspCan_Service(uint32_t now) { (void)now; }
 bool BspCan_OutputsArmed(void) { return can_armed; }
 bool BspCan_RecoveryReady(uint32_t now) { (void)now; return can_ready; }
@@ -479,6 +483,25 @@ int main(void)
     CmdController_Task(now_ms); MsgCenter_Dispatch();
     assert(chassis.enabled && !chassis.spin_mode && fabsf(chassis.vy + .5f) < 1e-5f);
     assert(gimbal.yaw_speed_cap_rpm == 10 && !shooter.friction_enabled && !shooter.feed_enabled);
+    /* Big yaw +90°, minor yaw -45° across zero. Only Phase 2 needs both. */
+    DualYawConfig dy = *robot.dual_yaw;
+    robot.dual_yaw = &dy;
+    dy.minor_center_ticks = 64;
+    minor_snapshot = yaw_snapshot;
+    minor_snapshot.position = 8192 + 64 - 1024;
+    CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(chassis.enabled && fabsf(chassis.vy + .5f) < 1e-5f);
+    dy.enabled = true;
+    CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(chassis.enabled && fabsf(chassis.vx - .353553f) < 1e-5f &&
+           fabsf(chassis.vy + .353553f) < 1e-5f);
+    minor_snapshot.feedback_timestamp_ms = now_ms - 21U;
+    CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(!chassis.enabled);
+    minor_snapshot.feedback_timestamp_ms = now_ms;
+    minor_snapshot.feedback_valid = false;
+    CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(!chassis.enabled);
     robot.nav_bridge = NULL;
     now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
     assert(!gimbal.enabled && !chassis.enabled);

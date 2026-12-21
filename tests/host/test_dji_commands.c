@@ -10,6 +10,7 @@
 #include "motor_driver.h"
 #include "dji_motor_protocol.h"
 #include "robot_config.h"
+#include "sentry_swerve.h"
 #include "message_center.h"
 
 CAN_Manager_t can1_manager, can2_manager;
@@ -289,6 +290,29 @@ static void test_deadlines(const RobotConfig_t *robot) {
  puts("DJI expiry: PASS (per-slot age, partial refresh, no new command, clock wrap)");
 }
 
+/* Send logical IDs as payloads so a bus or slot swap is visible on the wire. */
+static void test_sentry_groups(void)
+{
+    const RobotConfig_t *robot = &g_robot_config_sentry_swerve;
+    assert(CAN_Manager_Init(&can1_manager, CAN_CHANNEL_1, &handles[0], robot, &registries[0]) == HAL_OK);
+    assert(CAN_Manager_Init(&can2_manager, CAN_CHANNEL_2, &handles[1], robot, &registries[1]) == HAL_OK);
+    count = 0;
+    for (uint8_t id = 1; id <= 10; ++id) {
+        CAN_Manager_t *manager = id <= 5 ? &can1_manager : &can2_manager;
+        assert(CAN_Manager_SendMotorCurrent(manager, id, id) == HAL_OK);
+    }
+    MotorDriver_FlushAll();
+    const uint8_t expected[4][8] = {
+        {0,1, 0,2}, {0,3, 0,4, 0,5}, {0,8, 0,9, 0,10}, {0,6, 0,7}
+    };
+    assert(count == 4);
+    for (unsigned i = 0; i < count; ++i) {
+        assert(frames[i].bus == (i < 2 ? BSP_CAN_CHANNEL_1 : BSP_CAN_CHANNEL_2));
+        assert(frames[i].id == (i % 2 ? 0x1FF : 0x200));
+        assert(!memcmp(frames[i].data, expected[i], 8));
+    }
+}
+
 int main(void)
 {
     const RobotConfig_t *robot = RobotConfig_Get();
@@ -354,6 +378,7 @@ int main(void)
     cfg.can_tx_id = 0x1FF; // Bypass adapter and ensure CAN boundary also rejects mismatch.
     assert(CAN_Manager_SendMotorCurrent(&can1_manager, 5, 100) == HAL_ERROR);
     adapter->flush(); assert(count == 9);
+    test_sentry_groups();
     puts("DJI voltage/current command integration: PASS");
     return 0;
 }

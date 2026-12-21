@@ -72,16 +72,51 @@ stage_remain_time:u16 robot_id current_hp:u16 shooter_heat:u16 team_color is_att
 
 Command values reflect the routed chassis command before wheel saturation.
 Sentry real values estimate normalized body motion from rotor RPM and
-steering encoders. Missing or stale feedback gives zero. Unconnected referee fields remain zero. The reference bridge's
+steering encoders. Missing or stale feedback gives zero. Unconnected referee
+fields remain zero. The reference bridge's
 ROS odometry output integrates these values and may fall back to command
 values. It has no metric calibration. Keep navigation on independently
 validated localization.
 
-The sentry profile pairs CAN1 drive IDs 4/3 with steer IDs 5/6 at 1084/6530
-ticks. Confirm yaw forward 5736 and sign +1, steering zeros, wheel directions
-and pitch limits 2775–3981 on the bench. First enabled control with all four
-feedback events aligns steering with zero drive for ten consecutive cycles
-within 100 ticks. A 5 s timeout stops all four motors until the chassis is
+### Sentry wiring
+
+Hardware IDs are local to each motor family and bus. Slots are zero-based.
+All five GM6020 motors use voltage mode. The red LED count is the feedback
+ID minus 0x200, with one or two beeps for CAN1 or CAN2.
+
+| Bus | Motor | Logical ID | Model / hardware ID | Feedback | Command / slot |
+|---|---|---:|---|---|---|
+| CAN1 | Drive A | 1 | M3508 / 1 | 0x201 | 0x200 / 0 |
+| CAN1 | Drive B | 2 | M3508 / 2 | 0x202 | 0x200 / 1 |
+| CAN1 | Steer A | 3 | GM6020 / 1 | 0x205 | 0x1FF / 0 |
+| CAN1 | Steer B | 4 | GM6020 / 2 | 0x206 | 0x1FF / 1 |
+| CAN1 | Big Yaw | 5 | GM6020 / 3 | 0x207 | 0x1FF / 2 |
+| CAN2 | Small Yaw | 6 | GM6020 / 1 | 0x205 | 0x1FF / 0 |
+| CAN2 | Pitch | 7 | GM6020 / 2 | 0x206 | 0x1FF / 1 |
+| CAN2 | Friction Right (+) | 8 | M3508 / 1 | 0x201 | 0x200 / 0 |
+| CAN2 | Friction Left (−) | 9 | M3508 / 2 | 0x202 | 0x200 / 1 |
+| CAN2 | Loader | 10 | M2006 / 3 | 0x203 | 0x200 / 2 |
+
+### Calibration
+
+**Phase 1 (default)** keeps Small Yaw at zero output. Big Yaw aims independently
+and supplies chassis heading. An unplugged Small Yaw still raises the offline
+alarm. Confirm steer zeros A/B 1084/6530, wheel directions, Big Yaw forward
+5736 and sign +1, and pitch zero 3412 and limits 2775–3981 on the bench.
+
+**Phase 2** requires hand measurement of Small Yaw center, both travel limits
+and encoder direction with motor outputs disabled. The 4096 center and ±80°
+range are placeholders. Set a symmetric range inside both mechanical stops
+and verify both yaw signs before enabling `s_dual_yaw.enabled` in
+`config/robots/sentry_swerve.c` and rebuilding. Small Yaw now aims and Big Yaw
+follows outside the 3° deadband. Chassis heading includes both angles. The
+gimbal monitor tracks the aiming axis in both phases. Missing feedback or
+Small Yaw more than 10° past a soft limit stops all three axes. Recovery
+requires 100 ms of stable, safe feedback.
+
+When the chassis is enabled and all four motors report feedback, the drives
+stay at zero until both steering axes are within 100 ticks of their zeros
+for ten consecutive cycles. A 5 s timeout stops all four motors until the chassis is
 disabled and re-enabled. CAN disarm or lost feedback requires fresh alignment.
 During motion, either steering error above 45° suppresses both drives.
 

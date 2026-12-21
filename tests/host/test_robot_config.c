@@ -9,8 +9,7 @@ int main(void)
 {
     const RobotConfig_t *robot = RobotConfig_Get();
     assert(robot && robot->motor_configs && robot->total_motor_count <= 16U);
-    assert(robot->total_motor_count == 9 && robot->shooter_motor_count == 3);
-    assert(robot->chassis_motor_count == 4 && robot->gimbal_motor_count == 2);
+    assert(robot->shooter_motor_count == 3 && robot->chassis_motor_count == 4);
     assert(robot->enable_imu_calibration);
     bool logical_id_used[16] = {false};
     for (uint8_t index = 0U; index < robot->total_motor_count; ++index) {
@@ -21,7 +20,7 @@ int main(void)
         /* 当前车型均为已知DJI电调，报警标签必须与现有反馈地址吻合。 */
         assert(motor->offline_alarm_id >= 1U && motor->offline_alarm_id <= 8U);
         assert(motor->can_rx_id == motor->offline_alarm_id +
-               (motor->type == MOTOR_TYPE_GM6020 ? 0x204U : 0x200U));
+               (!robot->swerve && motor->type == MOTOR_TYPE_GM6020 ? 0x204U : 0x200U));
         assert(DjiMotor_CommandLimit(motor) > 0);
         assert(motor->control_mode == MOTOR_CONTROL_APPLICATION);
         assert(motor->can_channel < CAN_CHANNEL_COUNT);
@@ -41,6 +40,7 @@ int main(void)
         }
     }
 #if defined(ROBOT_TYPE_infantry_standard)
+    assert(robot->total_motor_count == 9 && robot->gimbal_motor_count == 2 && !robot->dual_yaw);
     assert(robot->chassis_type == CHASSIS_TYPE_OMNI && robot->omni);
     assert(robot->omni->configured && !robot->swerve && !robot->nav_bridge);
     assert(robot->omni->wheels[0].radius_m == 0.07f);
@@ -91,25 +91,44 @@ int main(void)
     assert(robot->swerve->steer_drive_gate_deg == 45.0f);
     assert(robot->nav_bridge->allow_bt_scan && robot->chassis_follow->yaw_forward_ticks == 5736);
     assert(robot->chassis_follow->yaw_ccw_sign == 1);
-    const uint8_t hw[] = {0,1,2,3,4,5,6,7,5,3};
-    for (unsigned i = 0; i < 9; ++i) {
+    assert(robot->total_motor_count == 10 && robot->gimbal_motor_count == 3);
+    const DualYawConfig *dy = robot->dual_yaw;
+    assert(dy && !dy->enabled && dy->minor_center_ticks == 4096 && dy->minor_ccw_sign == 1);
+    assert(dy->minor_half_range_deg == 80 && dy->follow_deadband_deg == 3 &&
+           dy->follow_kp_rpm_per_deg == .5f && dy->follow_max_rpm == 80);
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(robot->swerve->modules[i].drive_motor_id == i+1);
+        assert(robot->swerve->modules[i].steer_motor_id == i+3);
+    }
+    const uint8_t alarm[] = {0,1,2,5,6,7,5,6,1,2,3};
+    const MotorRole_e roles[] = {
+        MOTOR_ROLE_CHASSIS_DRIVE, MOTOR_ROLE_CHASSIS_DRIVE,
+        MOTOR_ROLE_CHASSIS_STEER, MOTOR_ROLE_CHASSIS_STEER,
+        MOTOR_ROLE_GIMBAL_YAW, MOTOR_ROLE_GIMBAL_YAW_MINOR, MOTOR_ROLE_GIMBAL_PITCH,
+        MOTOR_ROLE_SHOOTER_FRICTION, MOTOR_ROLE_SHOOTER_FRICTION, MOTOR_ROLE_SHOOTER_FEED
+    };
+    for (unsigned i = 0; i < robot->total_motor_count; ++i) {
         const MotorConfig_t *m = &robot->motor_configs[i];
         unsigned id = m->motor_id;
-        assert(id >= 1 && id <= 9 && m->offline_alarm_id == hw[id]);
-        assert(m->can_channel == (id >= 3 && id <= 7 ? CAN_CHANNEL_1 : CAN_CHANNEL_2));
-        assert(m->tx_slot == (hw[id]-1)%4);
-        assert(m->can_tx_id == (id >= 5 && id <= 8 ? 0x2FF : 0x200));
-        if (id == 5 || id == 6 || id == 7) assert(m->direction == 1);
-        if (id == 1 || id == 2 || id == 9) {
-            assert(m->direction == 1 && m->limits.m3508.speed_limit == 10000.0f);
+        assert(id >= 1 && id <= 10 && m->offline_alarm_id == alarm[id]);
+        assert(m->role == roles[id-1]);
+        assert(m->can_channel == (id <= 5 ? CAN_CHANNEL_1 : CAN_CHANNEL_2));
+        assert(m->tx_slot == (alarm[id]-1)%4);
+        bool gm = id >= 3 && id <= 7;
+        assert(m->can_tx_id == (gm ? 0x1FF : 0x200));
+        assert(m->type == (gm ? MOTOR_TYPE_GM6020 : id == 10 ? MOTOR_TYPE_M2006 : MOTOR_TYPE_M3508));
+        if (gm) assert(m->protocol.dji.gm6020_mode == GM6020_COMMAND_VOLTAGE);
+        assert(m->direction == (id == 7 || id == 9 ? -1 : 1));
+        if (id >= 8) {
+            assert(m->limits.m3508.speed_limit == 10000.0f);
             assert(m->pid_inner.output_max == 0 && m->pid_inner.kp == 0 &&
                    m->pid_inner.ki == 0 && m->pid_inner.kd == 0 && m->pid_inner.integral_max == 0);
         }
-        if (id == 7) assert(m->yaw_control && !m->yaw_control->speed_loop_only);
-        if (id == 8) assert(m->pitch_control && m->limits.gm6020.initial_angle == 3412 &&
+        if (id == 5 || id == 6) assert(m->yaw_control && !m->yaw_control->speed_loop_only);
+        if (id == 7) assert(m->pitch_control && m->limits.gm6020.initial_angle == 3412 &&
                             m->limits.gm6020.angle_min == 2775 && m->limits.gm6020.angle_max == 3981);
-        if (id == 3 || id == 4) assert(m->pid_inner.output_max == 0 && m->pid_outer.kp == 10);
-        if (id == 5 || id == 6) assert(m->pid_outer.output_max == 108.3f && m->pid_inner.kp == 180);
+        if (id <= 2) assert(m->pid_inner.output_max == 0 && m->pid_outer.kp == 10);
+        if (id == 3 || id == 4) assert(m->pid_outer.output_max == 108.3f && m->pid_inner.kp == 180);
     }
 #endif
     return 0;

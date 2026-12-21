@@ -1,6 +1,6 @@
 # GM6020 模式与当前配置
 
-现行配置见 `config/robots/infantry_standard.c`。电调保存的内部模式
+下表为步兵配置，见 `config/robots/infantry_standard.c`。哨兵的五台 GM6020 均使用电压模式，见[哨兵接线表](guides/sentry-bridge.md#sentry-wiring)。电调保存的内部模式
 不会被本仓库自动读取或切换；软件协议与实物电调模式必须匹配。
 
 | 轴 | CAN / 硬件 ID | 反馈 ID | 控制帧 / 槽位 | 当前软件协议 |
