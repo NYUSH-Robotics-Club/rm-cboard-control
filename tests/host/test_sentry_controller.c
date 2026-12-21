@@ -59,7 +59,7 @@ static void feedback(unsigned omit, uint16_t a)
 {
     for (unsigned i = 0; i < 2; ++i) {
         MotorFeedbackEvent d = {.id = 1+i, .tick_ms = now, .speed = 300, .current = 25};
-        GM6020FeedbackEvent s = {.id = 3+i, .angle = i ? 6530 : a, .tick_ms = now};
+        GM6020FeedbackEvent s = {.id = 3+i, .angle = i ? (uint16_t)geometry.modules[1].steer_init_ticks : a, .tick_ms = now};
         if (d.id != omit) MsgCenter_Publish(TOPIC_MOTOR_FEEDBACK, &d, sizeof(d));
         if (s.id != omit) MsgCenter_Publish(TOPIC_GM6020_FEEDBACK, &s, sizeof(s));
     }
@@ -94,12 +94,15 @@ int main(void)
     assert(now == 0);
     armed = true;
     const ChassisController *c = ChassisApp_GetController();
+    const uint16_t a0 = (uint16_t)geometry.modules[0].steer_init_ticks;
+    const uint16_t b0 = (uint16_t)geometry.modules[1].steer_init_ticks;
+    const uint16_t a_far = (uint16_t)((a0 + 6916U) % 8192U); /* -1276 ticks (~-56 deg) */
     for (unsigned missing = 1; missing <= 4; ++missing) {
         init();
-        feedback(missing, 8000);
+        feedback(missing, a_far);
         command(true, 1);
         stopped();
-        feedback(0, 8000);
+        feedback(0, a_far);
         command(false, 1);
         stopped();
         command(true, 1);
@@ -107,7 +110,7 @@ int main(void)
         assert(c->steer_pids[0].target == 0);
         assert(fabsf(c->steer_pids[0].actual + 38 * 8192.0f / 360) < .01f);
         for (unsigned i = 0; i < 10; ++i) {
-            feedback(0, 1084);
+            feedback(0, a0);
             command(true, 1);
             assert(!output[1] && !output[2]);
         }
@@ -117,14 +120,14 @@ int main(void)
         assert(g_sentry_monitor.align_state == 2 && !g_sentry_monitor.drive_gated);
         assert(c->speed_pids[0].target == 3000.0f && c->speed_pids[1].target == 3000.0f);
         /* A is 683 ticks (~30 degrees) off target. B remains aligned. */
-        feedback(0, 1084 - 683);
+        feedback(0, (uint16_t)((a0 + 8192U - 683U) % 8192U));
         command(true, 1);
         assert(fabsf(c->speed_pids[0].target / 3000.0f - .8660254f) < .0002f);
         assert(c->speed_pids[1].target == 3000.0f && !g_sentry_monitor.drive_gated);
         assert(g_sentry_monitor.drive_target_rpm[0] == (int16_t)c->speed_pids[0].target);
-        feedback(0, 1084);
+        feedback(0, a0);
         /* Only module B is off target. Both drives stop before the steering slew clamp. */
-        GM6020FeedbackEvent b = {.id = 4, .angle = 5100, .tick_ms = now};
+        GM6020FeedbackEvent b = {.id = 4, .angle = (uint16_t)((b0 + 8192U - 1430U) % 8192U), .tick_ms = now};
         MsgCenter_Publish(TOPIC_GM6020_FEEDBACK, &b, sizeof(b));
         MsgCenter_Dispatch();
         command(true, 1);
@@ -132,26 +135,26 @@ int main(void)
         assert(g_sentry_monitor.steer_error_deg[1] > 45 && !c->current_pids[0].output);
         assert(!c->target_speeds[0] && !c->target_speeds[1]);
         assert(!c->speed_pids[0].target && !c->speed_pids[1].target);
-        feedback(0, 1084);
+        feedback(0, a0);
         command(true, 1);
         assert(output[1] && output[2]);
         assert(c->current_pids[0].actual == 25 && fabsf(measured - .1f) < .001f);
         command(true, 0);
         assert(!output[1] && !output[2] && !c->current_pids[0].output);
         now += 101;
-        feedback(missing, 1084);
+        feedback(missing, a0);
         command(true, 1);
         stopped();
         assert(measured == 0);
     }
-    feedback(0, 8000);
+    feedback(0, a_far);
     command(true, 1);
     now += geometry.steer_alignment_timeout_ms;
-    feedback(0, 8000);
+    feedback(0, a_far);
     command(true, 1);
     stopped();
     assert(g_sentry_monitor.align_state == 3);
-    feedback(0, 1084);
+    feedback(0, a0);
     for (unsigned i = 0; i < 12; ++i) command(true, 1);
     stopped();
     assert(g_sentry_monitor.align_state == 3);

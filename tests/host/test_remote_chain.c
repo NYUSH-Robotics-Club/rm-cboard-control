@@ -478,7 +478,7 @@ int main(void)
     robot = g_robot_config_sentry_swerve;
     bridge_command = (SentryBridgeCommand){.vx=.5f, .control_flags=0x45U, .scan_yaw_rate_deg_s=60};
     now_ms += 4;
-    yaw_snapshot.position = 5736 + 2048;
+    yaw_snapshot.position = (robot.chassis_follow->yaw_forward_ticks + 2048U) % 8192U;
     yaw_snapshot.feedback_timestamp_ms = now_ms;
     CmdController_Task(now_ms); MsgCenter_Dispatch();
     assert(chassis.enabled && !chassis.spin_mode && fabsf(chassis.vy + .5f) < 1e-5f);

@@ -729,7 +729,8 @@ static void test_dual_yaw(void) {
            c->pid_inner.output_max, c->pid_inner.integral_max);
  }
  MotorContext_t *big = &motors[5], *minor = &motors[6];
- motors[7].angle_raw = 3412;
+ const float pitch_zero = motors[7].config->limits.gm6020.initial_angle;
+ motors[7].angle_raw = (uint16_t)pitch_zero;
  big->angle_raw = 8100;
  GimbalApp_Init();
  GimbalCmd cmd = {.enabled = true, .yaw_rate = .5f};
@@ -743,7 +744,7 @@ static void test_dual_yaw(void) {
  sentry_step((GimbalCmd){.enabled=true, .vision_valid=true, .vision_frame=1,
                          .vision_pitch_err_rad=.1f}, false);
  const float delta = .1f * 8192.0f / (2.0f * (float)M_PI) / 1.195f;
- assert(fabsf(motors[7].angle_target - (3412.0f + delta)) < .01f);
+ assert(fabsf(motors[7].angle_target - (pitch_zero + delta)) < .01f);
  sentry_step((GimbalCmd){0}, false);
  assert_gimbal_stopped();
 

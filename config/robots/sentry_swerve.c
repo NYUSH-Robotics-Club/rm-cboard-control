@@ -12,13 +12,13 @@
 #define SENTRY_FRICTION_L_ID 2U
 #define SENTRY_LOADER_ID 3U
 
-#define SENTRY_STEER_A_ZERO 1084.0f
-#define SENTRY_STEER_B_ZERO 6530.0f
-#define SENTRY_YAW_FORWARD 5736U
-#define SENTRY_SMALL_YAW_CENTER 4096U /* 占位，手动标定中位与两端行程后才能启用。 */
-#define SENTRY_PITCH_ZERO 3412.0f
-#define SENTRY_PITCH_MIN 2775.0f
-#define SENTRY_PITCH_MAX 3981.0f
+#define SENTRY_STEER_A_ZERO 999.0f   /* 正后舵轮 (-R,0) 粗零点，待下地微调 */
+#define SENTRY_STEER_B_ZERO 6395.0f  /* 正前舵轮 (+R,0) 粗零点，待下地微调 */
+#define SENTRY_YAW_FORWARD 6715U
+#define SENTRY_SMALL_YAW_CENTER 4096U /* 占位，小yaw接线在线后手动标定中位与限位。 */
+#define SENTRY_PITCH_ZERO 5549.0f    /* 实测 IMU pitch=0.0° 水平编码 */
+#define SENTRY_PITCH_MIN 5495.0f     /* 实测下限 5449 + 2° 安全余量 */
+#define SENTRY_PITCH_MAX 6120.0f     /* 实测上限 6157 - 1.6° 安全余量 */
 
 #define DJI_ADDRESS(bus, hw) \
     .vendor = MOTOR_VENDOR_DJI, .control_mode = MOTOR_CONTROL_APPLICATION, \
@@ -63,8 +63,9 @@ static const NavBridgeConfig s_nav_bridge = {
  * 大 yaw 上的 Odin1 水平偏移 +113.6 mm。 */
 static const SwerveChassisConfig g_swerve_sentry = {
     .configured = true,
-    /* 舵向正逆由 steer_ccw_sign (±1) 标定。两台舵机按原生编码和转速闭环，direction 必须为 +1。 */
-    .steer_ccw_sign = 1,
+    /* 实测两台舵机俯视逆时针编码均递减（转子朝下），steer_ccw_sign = -1。
+     * A 在正后 (-R,0)：CCW 自转切向 -90° * (-1) = +2048；B 在正前 (+R,0)：+90° * (-1) = -2048。 */
+    .steer_ccw_sign = -1,
     .drive_max_rpm = 3000.0f,
     .spin_drive_rpm = 2500.0f,
     .vel_deadband = 0.08f,
@@ -165,7 +166,7 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
     },
     {
         DJI_GM(CAN_CHANNEL_2, SENTRY_PITCH_ID, GM6020_COMMAND_VOLTAGE),
-        .motor_id = 7, .direction = -1, .role = MOTOR_ROLE_GIMBAL_PITCH,
+        .motor_id = 7, .direction = 1, .role = MOTOR_ROLE_GIMBAL_PITCH,
         .limits.gm6020 = {
             .angle_min = SENTRY_PITCH_MIN, .angle_max = SENTRY_PITCH_MAX,
             .initial_angle = SENTRY_PITCH_ZERO, .gravity_zero_angle = SENTRY_PITCH_ZERO

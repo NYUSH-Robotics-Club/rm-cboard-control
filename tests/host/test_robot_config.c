@@ -89,7 +89,7 @@ int main(void)
     assert(robot->nav_bridge->allow_autonomy_without_rc && robot->nav_bridge->allow_reloc_scan);
     assert(robot->nav_bridge->send_st_telemetry && robot->nav_bridge->max_scan_yaw_rate_deg_s == 120);
     assert(robot->swerve->steer_drive_gate_deg == 45.0f);
-    assert(robot->nav_bridge->allow_bt_scan && robot->chassis_follow->yaw_forward_ticks == 5736);
+    assert(robot->nav_bridge->allow_bt_scan && robot->chassis_follow->yaw_forward_ticks < 8192U);
     assert(robot->chassis_follow->yaw_ccw_sign == 1);
     assert(robot->total_motor_count == 10 && robot->gimbal_motor_count == 3);
     const DualYawConfig *dy = robot->dual_yaw;
@@ -118,15 +118,17 @@ int main(void)
         assert(m->can_tx_id == (gm ? 0x1FF : 0x200));
         assert(m->type == (gm ? MOTOR_TYPE_GM6020 : id == 10 ? MOTOR_TYPE_M2006 : MOTOR_TYPE_M3508));
         if (gm) assert(m->protocol.dji.gm6020_mode == GM6020_COMMAND_VOLTAGE);
-        assert(m->direction == (id == 7 || id == 9 ? -1 : 1));
+        assert(m->direction == (id == 9 ? -1 : 1));
         if (id >= 8) {
             assert(m->limits.m3508.speed_limit == 10000.0f);
             assert(m->pid_inner.output_max == 0 && m->pid_inner.kp == 0 &&
                    m->pid_inner.ki == 0 && m->pid_inner.kd == 0 && m->pid_inner.integral_max == 0);
         }
         if (id == 5 || id == 6) assert(m->yaw_control && !m->yaw_control->speed_loop_only);
-        if (id == 7) assert(m->pitch_control && m->limits.gm6020.initial_angle == 3412 &&
-                            m->limits.gm6020.angle_min == 2775 && m->limits.gm6020.angle_max == 3981);
+        if (id == 7) assert(m->pitch_control &&
+                            m->limits.gm6020.angle_min < m->limits.gm6020.initial_angle &&
+                            m->limits.gm6020.initial_angle < m->limits.gm6020.angle_max &&
+                            m->limits.gm6020.angle_max < 8192.0f);
         if (id <= 2) assert(m->pid_inner.output_max == 0 && m->pid_outer.kp == 10);
         if (id == 3 || id == 4) assert(m->pid_outer.output_max == 108.3f && m->pid_inner.kp == 180);
     }

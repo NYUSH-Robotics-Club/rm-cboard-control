@@ -28,6 +28,9 @@ static void expect_zero(const ChassisKinematicsOutput *o)
 static void test_swerve(void)
 {
     SwerveChassisConfig cfg = *g_robot_config_sentry_swerve.swerve;
+    cfg.steer_ccw_sign = 1;
+    cfg.modules[0].steer_init_ticks = 1084.0f;
+    cfg.modules[1].steer_init_ticks = 6530.0f;
     ChassisKinematicsInput in = {.swerve = &cfg, .max_drive_speed = 3000};
     ChassisKinematicsOutput out;
     const ChassisStrategy *strategy = SwerveChassisStrategy_Get();
@@ -83,6 +86,15 @@ static void test_swerve(void)
     assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
     assert(out.steer_angle[0] >= 0 && out.steer_angle[0] < 8192);
     cfg = *g_robot_config_sentry_swerve.swerve;
+    in.max_drive_speed = 3000;
+    in.spin_mode = false; in.vx = 0; in.vy = 1; in.wz = 0;
+    assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
+    assert(SwerveChassis_EstimateBodyVelocity(&cfg, out.drive_speed, out.steer_angle, &x, &y, &z));
+    near(x, 0); near(y, 1); near(z, 0);
+    in.vy = 0; in.wz = 1;
+    assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
+    assert(SwerveChassis_EstimateBodyVelocity(&cfg, out.drive_speed, out.steer_angle, &x, &y, &z));
+    near(x, 0); near(y, 0); near(z, 1);
     in.steer_feedback_valid[1] = true;
     in.steer_current_ticks[1] = INFINITY;
     assert(strategy->compute(&in, &out) != ROBOT_STATUS_OK); expect_zero(&out);
