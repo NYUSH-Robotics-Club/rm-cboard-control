@@ -308,6 +308,7 @@ typedef struct {
     const MotorConfig_t *motor_configs;  // Pointer to motor configuration array
     uint8_t total_motor_count;           // Total number of motors
     uint8_t enable_imu_calibration;      // Enable IMU calibration at startup (1 = enabled, 0 = disabled)
+    bool mute_offline_alarm_buzzer;      // true: offline alarm keeps LED codes without beeping
     const OmniChassisConfig *omni;       // NULL for other chassis families.
     const ChassisFollowConfig *chassis_follow; /* NULL保留该车型原有模式换算。 */
     const SwerveChassisConfig *swerve;

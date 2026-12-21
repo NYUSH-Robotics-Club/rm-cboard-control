@@ -145,7 +145,7 @@ def openocd_command(executable, serial, port):
     return [str(executable), '-c', f'noinit; bindto 127.0.0.1; gdb_port disabled; telnet_port disabled; tcl_port {port}',
             '-f', str(fw.ROOT/'tools/openocd/stm32f407-stlink.cfg'),
             '-c', f'fw_select_serial {serial}; adapter speed 1000; '
-                  'stm32f4x.cpu configure -event examine-end {} -work-area-size 0; init']
+                  'stm32f4x.cpu configure -work-area-size 0 -event examine-end {}; init']
 
 
 def verify_image_readonly(client, expected, directory):

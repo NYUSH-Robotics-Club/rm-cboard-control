@@ -176,7 +176,7 @@ class SnapshotTests(unittest.TestCase):
     def test_server_has_no_work_ram_or_debugger_port(self):
         command = monitor.openocd_command('openocd', 'ABC123', 4567)
         options = ' '.join(command)
-        self.assertIn('-event examine-end {} -work-area-size 0', options)
+        self.assertIn('-work-area-size 0 -event examine-end {}', options)
         self.assertIn('gdb_port disabled', options)
         self.assertIn('bindto 127.0.0.1', options)
         self.assertNotIn('flash_checked', options)

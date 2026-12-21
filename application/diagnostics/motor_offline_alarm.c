@@ -135,8 +135,9 @@ void MotorOfflineAlarm_Task(uint32_t now_ms)
     }
     bool red = s_diag.hardware_id == 0U ||
                (elapsed < red_duration && elapsed % (2U * PULSE_MS) < PULSE_MS);
-    /* 每组开始先鸣n次，每次100ms，中间100ms静音；蓝灯期间静音。 */
-    bool beep = elapsed < 2U * PULSE_MS * s_diag.bus_number &&
+    /* 每组开始先鸣n次，每次100ms，中间100ms静音；蓝灯期间或静音车型不鸣叫。 */
+    bool beep = !s_robot->mute_offline_alarm_buzzer &&
+                elapsed < 2U * PULSE_MS * s_diag.bus_number &&
                 elapsed % (2U * PULSE_MS) < PULSE_MS;
     BspAlarm_Set(red, false, false, beep);
 }

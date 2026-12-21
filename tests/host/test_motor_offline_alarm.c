@@ -92,5 +92,9 @@ int main(void) {
  assert(red&&!beep&&MotorOfflineAlarm_GetDiagnostics()->config_invalid);
  reset();configs[1].motor_id=0;MotorOfflineAlarm_Init(&robot);step(0);
  assert(MotorOfflineAlarm_GetDiagnostics()->config_invalid);
+ /* 静音模式保留红蓝灯报码，但禁止蜂鸣。 */
+ reset(); robot.mute_offline_alarm_buzzer=true; snapshots[0].feedback_valid=false;
+ for(unsigned t=0;t<1000;t++){step(t);assert(!beep);}
+ assert(MotorOfflineAlarm_GetDiagnostics()->offline_mask==1);
  puts("motor offline alarm: PASS (counts, blue separation, rotation, recovery, time wrap)");
 }

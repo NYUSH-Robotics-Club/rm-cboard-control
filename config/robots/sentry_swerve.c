@@ -205,6 +205,7 @@ const RobotConfig_t g_robot_config_sentry_swerve = {
     .motor_configs = g_motor_configs_sentry_swerve,
     .total_motor_count = sizeof(g_motor_configs_sentry_swerve) / sizeof(MotorConfig_t),
     .enable_imu_calibration = 1,
+    .mute_offline_alarm_buzzer = true,
     .chassis_follow = &s_chassis_follow,
     .swerve = &g_swerve_sentry,
     .nav_bridge = &s_nav_bridge,
