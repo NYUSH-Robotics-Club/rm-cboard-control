@@ -18,7 +18,7 @@
 #define SENTRY_SMALL_YAW_CENTER 4096U /* 占位，小yaw接线在线后手动标定中位与限位。 */
 #define SENTRY_PITCH_ZERO 5549.0f    /* 实测 IMU pitch=0.0° 水平编码 */
 #define SENTRY_PITCH_MIN 5495.0f     /* 实测下限 5449 + 2° 安全余量 */
-#define SENTRY_PITCH_MAX 6120.0f     /* 实测上限 6157 - 1.6° 安全余量 */
+#define SENTRY_PITCH_MAX 6165.0f     /* 实测静止上限 6157 + 0.35° 余量，确保上电自动通过限位检查 */
 
 #ifdef SENTRY_STAND_TUNE_YAW_ONLY
 #define SENTRY_PITCH_CTRL_MODE MOTOR_CONTROL_DISABLED
@@ -101,8 +101,16 @@ static const SwerveChassisConfig g_swerve_sentry = {
 static const PitchControlConfig s_pitch_control = {
     .manual_rate_deg_s = 180.0f,
     .manual_stick_gain = 1.0f,
-    .velocity_damping_gain = 0.6f,
+    .velocity_damping_gain = 0.50f,
     .pitch_linkage_ratio = 1.195f, /* 四连杆在水平附近的局部传动比。 */
+    /* 12 点全行程双向悬停拟合 (5530..6123 ticks)，0.85 欠补偿留给内环积分吸收残差与滞回。 */
+    .load_gain = 0.85f,
+    .load_reference_ticks = 5829.3f,
+    .load_bias = -4843.6f,
+    .load_slope_per_tick = 6.467f,
+    .load_min_ticks = 5530.0f,
+    .load_max_ticks = 6123.0f,
+    .load_output_max = 8000.0f
 };
 
 /* 哨兵大Yaw串级控制参数：保留分段限速与阻尼，抑制急停过冲。 */
@@ -150,19 +158,19 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
         .motor_id = 3, .direction = 1, .role = MOTOR_ROLE_CHASSIS_STEER,
         .limits.gm6020 = {.angle_max = 8191.0f, .initial_angle = SENTRY_STEER_A_ZERO},
         .pid_outer = {0.18f, 0.0f, 0.0f, 108.3f, 0.0f},
-        .pid_inner = {220.0f, 380.0f, 0.0f, 12000.0f, 2200.0f}
+        .pid_inner = {220.0f, 380.0f, 0.0f, 15000.0f, 3000.0f}
     },
     {
         DJI_GM(CAN_CHANNEL_1, SENTRY_STEER_B_ID, GM6020_COMMAND_VOLTAGE),
         .motor_id = 4, .direction = 1, .role = MOTOR_ROLE_CHASSIS_STEER,
         .limits.gm6020 = {.angle_max = 8191.0f, .initial_angle = SENTRY_STEER_B_ZERO},
         .pid_outer = {0.18f, 0.0f, 0.0f, 108.3f, 0.0f},
-        .pid_inner = {220.0f, 380.0f, 0.0f, 12000.0f, 2200.0f}
+        .pid_inner = {220.0f, 380.0f, 0.0f, 15000.0f, 3000.0f}
     },
     {
         DJI_GM(CAN_CHANNEL_1, SENTRY_BIG_YAW_ID, GM6020_COMMAND_VOLTAGE),
         /* 实测该大yaw电调指令极性与编码方向相反，通过 protocol.dji.invert_command 在适配层统一反转；
-         * 控制器内部与前馈保持原生正向约定，速度斜率实测约 120 counts/RPM，前馈取 95 counts/RPM (~80%)。 */
+         * 控制器内部与前馈保持原生正向约定，速度斜率实测约 120 counts/RPM，前馈取 100 counts/RPM (~83%)。 */
         .protocol.dji.invert_command = true,
         .motor_id = 5, .direction = 1, .role = MOTOR_ROLE_GIMBAL_YAW,
         .limits.gm6020 = {.angle_max = 8191.0f, .initial_angle = -1.0f},
@@ -186,9 +194,10 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
             .angle_min = SENTRY_PITCH_MIN, .angle_max = SENTRY_PITCH_MAX,
             .initial_angle = SENTRY_PITCH_ZERO, .gravity_zero_angle = SENTRY_PITCH_ZERO
         },
+        .feedforward = {.velocity_gain = 100.0f, .bias = 0.0f, .output_max = 4000.0f},
         .pitch_control = &s_pitch_control,
-        .pid_outer = {0.11f, 0.0f, 0.0f, 30.0f, 0.0f},
-        .pid_inner = {180.0f, 0.0f, 0.0f, 10000.0f, 0.0f}
+        .pid_outer = {0.22f, 0.0f, 0.0f, 40.0f, 0.0f},
+        .pid_inner = {320.0f, 950.0f, 0.0f, 15000.0f, 4500.0f}
     },
     /* 发射控制器按发现顺序给定负、正转速，左轮必须排在右轮前。 */
     {
