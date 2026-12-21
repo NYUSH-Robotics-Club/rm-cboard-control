@@ -16,6 +16,7 @@
 
 #define MOTOR_FEEDBACK_TIMEOUT_MS 100U
 #define TICKS_PER_DEG (8192.0f / 360.0f)
+#define RAD_PER_TICK (6.28318530718f / 8192.0f)
 
 typedef struct {
     bool started;
@@ -95,6 +96,7 @@ void ChassisController_Init(ChassisController *c)
 static void reset_drive(ChassisController *c, unsigned i)
 {
     PID_Reset(&c->speed_pids[i]);
+    c->speed_pids[i].target = 0.0f;
     PID_Reset(&c->current_pids[i]);
     c->output_currents[i] = 0;
     c->target_speeds[i] = 0;
@@ -113,7 +115,7 @@ static void publish_monitor(const ChassisController *c, uint32_t now, const floa
         m->steer_target_ticks[i] = (uint16_t)c->steer_target_angles[i];
         m->steer_error_deg[i] = errors ? errors[i] / TICKS_PER_DEG : 0.0f;
         m->steer_voltage[i] = c->steer_output_currents[i];
-        m->drive_target_rpm[i] = (int16_t)c->target_speeds[i];
+        m->drive_target_rpm[i] = (int16_t)c->speed_pids[i].target;
     }
     m->align_state = s_align.fault ? 3U : s_align.complete ? 2U : s_align.started ? 1U : 0U;
     m->running = c->running;
@@ -241,8 +243,10 @@ void ChassisController_ComputeCurrents(ChassisController *c, uint32_t now)
     for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
         uint8_t drive = s_drive[i]->motor_id, steer = s_steer[i]->motor_id;
         Motor_Feedback *d = &c->motor_feedbacks[i], *s = &c->steer_feedbacks[i];
-        float target = c->target_speeds[i];
-        if (gated || fabsf(target) <= s_swerve->drive_output_deadband_rpm) {
+        /* 沿当前轮向投影，保留原始目标以免重复计算时累乘。 */
+        float target = gated ? 0.0f :
+            c->target_speeds[i] * fmaxf(0.0f, cosf(errors[i] * RAD_PER_TICK));
+        if (fabsf(target) <= s_swerve->drive_output_deadband_rpm) {
             reset_drive(c, i);
         } else {
             float current = PID_Calculate(&c->speed_pids[i], target, d->speed);
@@ -262,7 +266,7 @@ void ChassisController_ComputeCurrents(ChassisController *c, uint32_t now)
         }
         float voltage = PID_Calculate(&c->steer_speed_pids[i], rpm, s->speed);
         c->steer_output_currents[i] = (int16_t)clamp(voltage, MotorDriver_GetCommandLimit(steer));
-        if (MotorService_CommandConfigured(drive, c->target_speeds[i], c->output_currents[i]) != ROBOT_STATUS_OK ||
+        if (MotorService_CommandConfigured(drive, c->speed_pids[i].target, c->output_currents[i]) != ROBOT_STATUS_OK ||
             MotorService_CommandConfigured(steer, c->steer_target_angles[i], c->steer_output_currents[i]) != ROBOT_STATUS_OK) {
             ChassisController_Stop(c);
             return;

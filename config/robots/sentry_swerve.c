@@ -57,6 +57,10 @@ static const NavBridgeConfig s_nav_bridge = {
     .max_scan_yaw_rate_deg_s = 120.0f
 };
 
+/* CAD《一个烧饼.STEP》：两主动舵轮沿对角布置，纵横各偏 ±184 mm（回转半径 0.2602 m），
+ * 轮半径 0.048 m，另有两只被动 Ø153 mm 全向支撑轮。以 B→A 为 +X，自转切向 A/B 为 ±2048 刻度。
+ * Pitch 四连杆 75/36/70/30 mm，水平处约 1.195°/°。相机高于膛轴 40.5 mm，
+ * 大 yaw 上的 Odin1 水平偏移 +113.6 mm。 */
 static const SwerveChassisConfig g_swerve_sentry = {
     .configured = true,
     /* 舵向正逆由 steer_ccw_sign (±1) 标定。两台舵机按原生编码和转速闭环，direction 必须为 +1。 */

@@ -1,0 +1,161 @@
+# 哨兵整车运动算法与分阶段调参手册
+
+本手册基于实机 3D 模型（`一个烧饼.STEP`）与当前 `sentry` 分支固件编写，覆盖 **2 舵轮 + 2 从动全向轮底盘**、**共轴双 Yaw 云台（大 Yaw 360° + 小 Yaw ~180°）**、**四连杆 Pitch + 重力补偿** 的完整离线算法选型与上电实操步骤。
+
+---
+
+## 一、底盘结构分析与最佳运动算法
+
+### 1.1 实测机械结构（来自 CAD + 实机接线确认）
+- **驱动配置**：2 主动对角舵轮 + 2 从动 Ø153 mm 全向支撑轮（无动力、平面内自由滚滑，不引入额外运动学约束）。
+- **几何参数**：
+  - 两舵轮对称位于 `(±184, ±184) mm`，旋转半径 $R = 184\sqrt{2} = 0.2602\text{ m}$，对角轴距 $0.5204\text{ m}$。
+  - 舵轮包胶外径 $96\text{ mm}$（半径 $r = 0.048\text{ m}$），偏心距 $< 1\text{ mm}$（可按中心舵轮建模）。
+  - 舵向 GM6020 为 **1:1 直驱、转子朝下**（A/B 两轮同极性，与转子朝上的小 Yaw 极性相反）。
+- **推荐底盘坐标系（零 45° 误差，最易标定）**：
+  - 定义底盘 **`+X` = 舵轮 B 指向舵轮 A 的对角线方向**，此时模块位置为 $r_A = (+R, 0)$、$r_B = (-R, 0)$，小陀螺切线正好是精确的 **`±90°`（`±2048 ticks`）**，与 `config/robots/sentry_swerve.c` 现有 `spin_tangent_offset_ticks = {+2048, -2048}` 完全吻合。
+
+### 1.2 推荐的 2 舵轮最佳运动算法（已集成在固件中）
+对 2 主动舵轮 + 2 从动全向轮，最优控制算法不是“要么纯平移要么纯旋转”的分段切换，而是**全向刚体逆运动学 + 四项防打架保护**：
+
+1. **精确刚体速度合成（支持小陀螺边转边走与 Nav2 任意曲率弧线）**
+   在 B→A 对角线底盘系中，给定目标车体速度 $(v_x, v_y, \omega)$：
+   $$v_A = \begin{bmatrix} v_x \\ v_y + \omega R \end{bmatrix}, \qquad v_B = \begin{bmatrix} v_x \\ v_y - \omega R \end{bmatrix}$$
+   每只舵轮独立解出目标航向 $\theta_i = \operatorname{atan2}(v_{iy}, v_{ix})$ 与驱动目标 $\|v_i\|$（`swerve_chassis_strategy.c` 中当 `enable_spin_translate_mix = true` 时即按此精确向量合成）。
+2. **同比例饱和缩放（Desaturation）**
+   若 $\max(\|v_A\|, \|v_B\|) > v_{\max}$，对两只轮子同乘 $v_{\max} / \max(\|v_A\|, \|v_B\|)$，保持瞬时旋转中心（ICR）不变，避免饱和时车体走歪。
+3. **180° 就近反转（Shortest-Arc Flip）**
+   目标转角与当前舵向角差超过 90° 时，舵向加 180°（`+4096 ticks`）同时驱动转速取反，把最大舵向摆幅压在 ±90° 内，换向速度快一倍。
+4. **余弦投影降速 + 45° 安全门控（Cosine Scaling + Drive Gate）**
+   - 当任一舵向误差 $|\Delta\theta| > 45^\circ$（`steer_drive_gate_deg`）时，两路驱动立刻清零，禁止轮子横着搓地。
+   - 当 $|\Delta\theta| \le 45^\circ$ 时，驱动目标转速乘以 $\cos(\Delta\theta)$（`sentry_controller.c`）：误差 0° 时给 100% 转速，误差 30° 时平滑降到 86.6%，起步换向丝滑、显著降低打滑与过流。
+5. **后续可叠加的二阶优化（实车跑稳后再按需加）**
+   - 驱动加速度斜坡/底盘功率限幅（防急启停翘头或超裁判系统功率）。
+   - 小陀螺开启 `enable_spin_translate_mix = true` 前，先用默认 `false` 把纯平移和纯小陀螺分别验准。
+
+---
+
+## 二、底盘标定与调参步骤（Phase 1：先调明白底盘）
+
+全程保证 **Phase 1 默认配置 `s_dual_yaw.enabled = false`**（小 Yaw 强制 0 出力）。
+
+### 第 1 步：CAN 在线确认 + 手转标定（遥控关闭、24V 上电、底盘架空）
+在 NUC 上运行实时探针：
+```bash
+PATH="$HOME/.local/opt/rm-firmware/openocd-0.12.0-7/xpack-openocd-0.12.0-7/bin:$PATH" \
+/home/nyu/.local/share/uv/python/cpython-3.12-linux-x86_64-gnu/bin/python3.12 \
+  ~/Codespace/rm-cboard-control/tools/can_calibrate.py \
+  --elf ~/Codespace/rm-cboard-control/build/sen-debug/NYUSH_Infantry.elf \
+  --serial 066FFF535548877187253359 \
+  --with-imu --mode watch --duration 0 --hz 10
+```
+1. 确认 CAN1 四个底盘电机全部 ~1000 Hz 在线：`0x201`(驱动A)、`0x202`(驱动B)、`0x205`(舵向A)、`0x206`(舵向B)，以及 `0x207`(大Yaw)。
+2. **标定舵向零点**：用直尺贴齐两舵轮，使两轮共线指向 **B → A 方向**（底盘 `+X`），记录静止编码器均值写入 `SENTRY_STEER_A_ZERO`、`SENTRY_STEER_B_ZERO`。
+3. **标定舵向极性**：俯视逆时针手转两舵轮，若编码器增大则 `steer_ccw_sign = 1`，减小则 `-1`（两轮必须一致；由 CAD 预判两轮均朝下安装，极性相同）。
+4. **标定驱动轮方向**：沿刚刚摆好的 B→A 正方向手滚两轮，看 `0x201`/`0x202` 的 `speed_rpm` 符号；若为负，把对应电机的 `.direction` 设为 `-1`（注意：舵向 6020 的 `.direction` 必须保持 `+1`，极性只由 `steer_ccw_sign` 控制）。
+5. **标定大 Yaw 零点与方向**：把大 Yaw 转到与底盘 `+X`（B→A）同向，记录 `0x207` 写入 `SENTRY_YAW_FORWARD`；俯视逆时针转大 Yaw，看编码器增减确定 `s_chassis_follow.yaw_ccw_sign`。
+
+### 第 2 步：架空闭环验证（安全验证舵向与驱动 PID）
+1. 遥控拨杆下位解锁 CAN 后，轻推摇杆：
+   - 观察 `g_sentry_monitor.align_state` 从 `1` 跳到 `2`（两舵轮 10 周期稳在 100 ticks 内，无震荡）。
+   - 若舵向震荡：先降舵向内环 `pid_inner.kp`（默认 `180` -> `120`）或降外环 `pid_outer.kp`（默认 `0.11` -> `0.07`）；若跟不上/静差大：适当提高内环 `kp` 再补少量 `ki`。
+   - 轻推前后左右和旋转，架空肉眼确认：两轮平行、转动方向一致、纯旋转切向与驱动方向配合正确（不反向）。
+
+### 第 3 步：落地自动微调（平行度 + 小陀螺丝滑度）
+1. **消除内八/外八误差 $d = (\delta_A - \delta_B)/2$（最敏感方向 = 沿 B→A 对角线往返直行）**
+   - 保持大/小 Yaw 相对底盘静止，以低速（`0.2~0.3 m/s`）沿 `+X` 前进、再沿 `-X` 后退，记录 `can_calibrate.py --with-imu --json` 中的稳态 `gyro_z_deg_s`。
+   - 计算奇对称角速度 $\omega_{\text{odd}} = (\bar\omega_+ - \bar\omega_-)/2$（自动抵消陀螺仪零偏），得平行度误差：
+     $$\hat d \approx \frac{R\,\omega_{\text{odd}}}{u}\quad(\text{rad})$$
+   - 按 70% 步长反方向微调两零点：$Z_A \leftarrow Z_A - s K \hat d$、$Z_B \leftarrow Z_B + s K \hat d$（$K = 8192 / 2\pi$，单次上限 1°），1~2 轮即可把两轮平行度压到 `< 0.25°`。
+2. **开启边转边走**
+   - 纯平移和纯小陀螺完全平稳后，再把 `g_swerve_sentry.enable_spin_translate_mix` 改为 `true`，按实车手感微调 `spin_translate_scale`（初始 `0.55`）与 `spin_drive_rpm`（初始 `2500`）。
+3. **装上 Odin One 后**
+   - 注意 Odin 装在大 Yaw 刚体上且水平偏心 `113.6 mm`，标定和导航 TF 需经 `chassis -> 大Yaw编码器 -> ODIN` 换算。
+
+---
+
+## 三、云台 Yaw 调参方案（先单大 Yaw -> 再双 Yaw 联动）
+
+工具：全程用 `tools/gimbal_monitor.py` 录 CSV 波形（目标/实际转速、位置误差、电流/电压、PID 分项），每次只改一个参数。
+
+### 3.1 Phase 1：先调通单大 Yaw（`s_dual_yaw.enabled = false`）
+1. **确认模式与零限幅安全**：确认大 Yaw GM6020 电调模式与软件一致（当前 `GM6020_COMMAND_VOLTAGE`，`0x1FF`）；初始把外环 `pid_outer` 留保守值，重点先调内环。
+2. **Step A — 调速度内环 `pid_inner`（最关键！）**
+   - 可先设 `s_yaw_control.speed_loop_only = true`（仅大 Yaw 单独调试时可用！Phase 2 双 Yaw 会自动禁止此开关）。
+   - `ki = 0, kd = 0`，从小到大调 `pid_inner.kp`（例如从 `80` 起步，步进 `+30`），轻推摇杆给阶跃转速，直到响应干脆、轻微超调后退回 15%。
+   - 再加 `pid_inner.ki`（如 `5 ~ 20`，限制 `integral_max`），消除低速静差与阻力滞后。
+3. **Step B — 加速度前馈 `feedforward`**
+   - 让大 Yaw 以 2~3 个恒定低/中转速（如 10、30、60 RPM）转动，记录稳态指令电压 `command_raw` 与转速比值，得到 `feedforward.velocity_gain`（先取实测斜率的 70%~80%，设好 `output_max` 上限），能大幅减轻内环积分负担、提高匀速扫描和跟瞄跟手度。
+4. **Step C — 闭合位置外环 `pid_outer` 与分段阻尼 `yaw_control`**
+   - 关闭 `speed_loop_only = false`。
+   - 调 `pid_outer.kp`（默认 `0.066` 对应 RPM/tick；先小后大，看 30° 阶跃无过冲）。
+   - 用本仓库已内置的分段限速与阻尼收敛超调（`s_yaw_control`）：
+     - `approach_error_deg` / `approach_speed_rpm`（接近区降速，默认 30° / 30 RPM）
+     - `near_error_deg` / `near_speed_rpm`（近零区防冲过头，默认 10° / 10 RPM）
+     - `near_damping_gain` / `approach_damping_gain` / `far_damping_gain`（速度阻尼，默认 `0.35`，过冲大就往上加，发粘就往下减）
+   - 摇杆松手刹车：`manual_stop_speed_rpm`（需要急停手感时设为 `3~5 RPM`）。
+5. **Step D — 小陀螺顶部 IMU 稳像**
+   - 切小陀螺模式（`YAW_CONTROL_SPIN`），确认俯视逆时针转动云台时 BMI088 `gyro_z_deg_s` 与编码器增量符号一致；观察稳像残差，微调 `pid_inner` 与阻尼即可。
+
+### 3.2 Phase 2：开启双 Yaw 联动（小 Yaw 高频 + 大 Yaw 跟随）
+1. **上电前必须手转标定小 Yaw（CAN2 `0x205`）**：
+   - CAN 未解锁状态下，手转小 Yaw 到左右两端接近 ODIN 保护架/硬限位前停住，记录两端编码器 `raw_L`、`raw_R`。
+   - 取中位写入 `SENTRY_SMALL_YAW_CENTER`；算总行程的一半再**扣除 10°~15° 安全余量**写入 `s_dual_yaw.minor_half_range_deg`（例如实测总行程 170°，半行程设为 `70°~75°`，禁止直接用占位 `80°` 盲启！）。
+   - 确认俯视逆时针转小 Yaw 时编码器增减，写入 `s_dual_yaw.minor_ccw_sign`（CAD 预判转子朝上，与舵向相反）。
+2. **先单调小 Yaw，再调大 Yaw 跟随**：
+   - 将 `s_dual_yaw.enabled = true`，先给极保守的大 Yaw 跟随参数：`follow_deadband_deg = 5.0f`、`follow_kp_rpm_per_deg = 0.25f`、`follow_max_rpm = 30.0f`。
+   - 轻推摇杆验证三件事：
+     1. 小 Yaw 快速响应、到达 `±minor_half_range_deg` 时被软限位稳稳拦住；
+     2. 大 Yaw 往**使小 Yaw 回中**的方向平滑转动（若反而越推越偏，立即松手禁用并检查 `yaw_ccw_sign` / `minor_ccw_sign` 符号！）；
+     3. 松开摇杆后，大 Yaw 继续把小 Yaw 带回中位且**枪口在空间中保持不动、最终双轴平稳归零停住**（运动解耦验证）。
+   - 最后逐步调快大 Yaw 跟随：`follow_deadband_deg -> 2°~3°`，`follow_kp_rpm_per_deg -> 0.5~1.0 RPM/deg`（时间常数约 0.2~0.3 s），`follow_max_rpm -> 60~100 RPM`；若大 Yaw 带着小 Yaw 一起低频晃动，说明 `follow_kp` 过大或大 Yaw 内环太软，先硬大 Yaw `pid_inner` 再降 `follow_kp`。
+
+---
+
+## 四、Pitch 四连杆机构 + 重力补偿调参方案
+
+### 4.1 机械关键特征（来自 `一个烧饼.STEP`）
+- **四连杆尺寸**：机架 `75 mm` / 电机曲柄 `36 mm` / 长连杆 `70 mm` / 枪管曲柄 `30 mm`，水平附近局部传动比约 **`1.195°` 枪管 / `1°` 电机**，全行程约 `-31° ~ +46°`（对应电机转角约 `60°` ≈ `1365 ticks`）。
+- **相机外参**：海康 CS016UC 随 Pitch 运动，光轴平行于枪管、正上方 **`40.5 mm`**。
+- **为什么传统纯正弦重力补偿不够精准**：电机轴感受到的静态负载扭矩是
+  $$\tau_{\text{motor}}(\alpha) = \big(m g L \cos(\theta(\alpha) - \theta_{\text{cg}}) + \tau_{\text{cable/spring}}\big)\cdot \frac{d\theta}{d\alpha}(\alpha)$$
+  在 60° 电机转角行程内，受四连杆雅可比 $d\theta/d\alpha$ 与走弹管/线束弹性叠加影响，实测负载曲线往往更接近一条**带偏置的斜线**。本仓库 `pitch_control_math.c` **已经内置了经验负载前馈 `PitchControl_Load`**（外加 `gimbal_controller.c` 的 `gravity_compensation * sin(...)`），正好完美适配四连杆！
+
+### 4.2 Pitch 五步实操调参法
+1. **第 1 步：手转标定真实硬限位（最优先！）**
+   - 保持 CAN 未解锁，手托枪管缓慢推到最低俯角和最高仰角（留出 3°~5° 机械余量），用 `can_calibrate.py` 读 `CAN2 0x206`（上次实测静止在 `6155`，对应仰角 `27.4°`）。
+   - 将实测安全上下界写入 `SENTRY_PITCH_MIN`、`SENTRY_PITCH_MAX`，水平位写入 `SENTRY_PITCH_ZERO`，同时核对 `direction`（往上推遥控 Pitch 杆时目标应朝抬头方向移动）。
+2. **第 2 步：极保守闭环先让 Pitch 稳住（关掉所有前馈/重力补偿）**
+   - 确保 `gravity_compensation = 0`、`load_gain = 0`、`feedforward.output_max = 0`。
+   - 给保守初始 PID：`pid_outer = {0.10, 0, 0, 30, 0}`、`pid_inner = {100, 10, 0, 8000, 1500}`（需要一点内环 `ki` 才能托住枪管静态悬停），`velocity_damping_gain = 0.4`。
+   - 轻推摇杆确认上下限位保护生效、不撞机械止挡、不抖动。
+3. **第 3 步：5 点静态悬停电压法拟合重力/连杆负载补偿（核心！）**
+   - 打开 `tools/gimbal_monitor.py`，把 Pitch 依次停在均匀分布的 **5 个角度**（例如俯角下限+5°、-10°、水平 0°、+15°、仰角上限-5°），每个点静止稳住 2 秒，记录稳态编码器 `q_k` 和稳态输出电压 `u_k`（`pitch_command_raw`）。
+   - 做一次线性最小二乘拟合（以中位 $q_{\text{ref}}$ 为参考）：
+     $$u(q) \approx b + k \cdot (q - q_{\text{ref}})$$
+   - 填进 `sentry_swerve.c` 的 `s_pitch_control`：
+     - `load_reference_ticks = q_ref`
+     - `load_bias = b`
+     - `load_slope_per_tick = k`
+     - `load_min_ticks = SENTRY_PITCH_MIN`、`load_max_ticks = SENTRY_PITCH_MAX`
+     - `load_output_max = 1.2 * max(|u_k|)`（限幅保护）
+     - **`load_gain` 从 `0.5` 起步试车 -> 确认方向完全正确（撤掉大部分积分负担而非反推）-> 再提到 `0.85 ~ 0.95`！**（保留 5%~15% 给内环小积分兜底，防止过补偿漂移。）
+   - 若 5 点数据呈现出明显弯曲（残差 > 400 电压刻度），再把主项留给 `load_bias`/`load_slope_per_tick`，并用少量 `gravity_compensation` 补二次曲率即可。
+4. **第 4 步：精调 Pitch 动态手感与抗抖动**
+   - 加上重力前馈后，Pitch 上下对称性会立刻变好：此时把内环 `pid_inner.ki` 调小（只做微弱残差兜底，避免换向积分饱和），逐步提高 `pid_inner.kp` 和 `pid_outer.kp` 直到俯仰跟手、指哪停哪；若停住时有微颤，增大 `velocity_damping_gain`（如 `0.6 -> 1.0`）。
+5. **第 5 步：视觉自瞄阶段的四连杆精确映射**
+   - 当开启视觉自瞄下发 `vision_pitch_err_rad`（枪管仰角误差）时，因四连杆传动比 $d\theta/d\alpha \approx 1.195$（且随角度变化），将视觉误差除以当地雅可比 $d\theta/d\alpha(\alpha)$ 再转为电机编码器增量（当前在水平附近可直接按 `/ 1.195f` 近似，大仰俯角再查表/闭式解 `75/36/70/30 mm` 方程）。
+
+---
+
+## 五、整车调参总顺序 Checklist
+
+| 阶段 | 目标 | 核心验证指标 |
+|---|---|---|
+| **Stage 1** | 修好 CAN1 `0x202`，4 底盘电机 1 kHz 全在线 | `can_calibrate.py` 无掉线 |
+| **Stage 2** | 断力手转标定：两舵轮 B→A 零点、舵向/驱动极性、大 Yaw 前向零点、Pitch 安全限位 | 零点误差 `< 2°`，方向 100% 确认 |
+| **Stage 3** | 底盘架空闭环：舵轮对齐、平移/小陀螺方向验证 | `align_state=2`，无震荡/反向 |
+| **Stage 4** | 底盘落地微调：对角线往返消内八/外八、开 `enable_spin_translate_mix` | 平行度 `< 0.25°`，小陀螺不跑偏 |
+| **Stage 5** | 云台 Phase 1：单大 Yaw PID/前馈 + Pitch 5 点重力补偿 + 动态精调 | 无静差、上下手感对称、无过冲 |
+| **Stage 6** | 云台 Phase 2：标定小 Yaw 180° 限位，开启 `s_dual_yaw.enabled = true` | 小 Yaw 限位安全、大 Yaw 平滑跟中不打转 |
+| **Stage 7** | 装机 Odin One + 导航桥联调（大 Yaw TF 外参 + `sentry_bridge.py` SX/ST + Nav2） | 定点往返与重定位扫描丝滑稳定 |

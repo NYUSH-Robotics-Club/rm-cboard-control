@@ -115,6 +115,14 @@ int main(void)
         assert(output[1] > 0 && output[2] > 0 && c->current_loop_enabled[0]);
         assert(g_sentry_monitor.magic == 0x53454E4DU && !(g_sentry_monitor.seq & 1U));
         assert(g_sentry_monitor.align_state == 2 && !g_sentry_monitor.drive_gated);
+        assert(c->speed_pids[0].target == 3000.0f && c->speed_pids[1].target == 3000.0f);
+        /* A is 683 ticks (~30 degrees) off target. B remains aligned. */
+        feedback(0, 1084 - 683);
+        command(true, 1);
+        assert(fabsf(c->speed_pids[0].target / 3000.0f - .8660254f) < .0002f);
+        assert(c->speed_pids[1].target == 3000.0f && !g_sentry_monitor.drive_gated);
+        assert(g_sentry_monitor.drive_target_rpm[0] == (int16_t)c->speed_pids[0].target);
+        feedback(0, 1084);
         /* Only module B is off target. Both drives stop before the steering slew clamp. */
         GM6020FeedbackEvent b = {.id = 4, .angle = 5100, .tick_ms = now};
         MsgCenter_Publish(TOPIC_GM6020_FEEDBACK, &b, sizeof(b));
@@ -123,6 +131,7 @@ int main(void)
         assert(!output[1] && !output[2] && output[4] && g_sentry_monitor.drive_gated);
         assert(g_sentry_monitor.steer_error_deg[1] > 45 && !c->current_pids[0].output);
         assert(!c->target_speeds[0] && !c->target_speeds[1]);
+        assert(!c->speed_pids[0].target && !c->speed_pids[1].target);
         feedback(0, 1084);
         command(true, 1);
         assert(output[1] && output[2]);
