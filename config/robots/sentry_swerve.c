@@ -22,8 +22,10 @@
 
 #ifdef SENTRY_STAND_TUNE_YAW_ONLY
 #define SENTRY_PITCH_CTRL_MODE MOTOR_CONTROL_DISABLED
+#define SENTRY_MAX_SCAN_DEG_S 300.0f
 #else
 #define SENTRY_PITCH_CTRL_MODE MOTOR_CONTROL_APPLICATION
+#define SENTRY_MAX_SCAN_DEG_S 120.0f
 #endif
 
 #define DJI_ADDRESS_MODE(bus, hw, ctrl_mode) \
@@ -64,7 +66,7 @@ static const NavBridgeConfig s_nav_bridge = {
     .allow_reloc_scan = true,
     .allow_bt_scan = true,
     .send_st_telemetry = true,
-    .max_scan_yaw_rate_deg_s = 120.0f
+    .max_scan_yaw_rate_deg_s = SENTRY_MAX_SCAN_DEG_S
 };
 
 /* CAD《一个烧饼.STEP》：两主动舵轮沿对角布置，纵横各偏 ±184 mm（回转半径 0.2602 m），
@@ -114,14 +116,14 @@ static const YawControlConfig s_yaw_control = {
     .near_error_deg = 8.0f,
     .near_speed_rpm = 15.0f,
     .brake_speed_rpm = 40.0f,
-    .near_damping_gain = 0.45f,
+    .near_damping_gain = 0.55f,
     /* 近端阻尼平滑与高速制动保持。 */
     .near_damping_blend_deg = 3.0f,
     .near_brake_release_rpm = 6.0f,
     .near_brake_full_rpm = 18.0f,
     .approach_error_deg = 35.0f,
     .approach_speed_rpm = 35.0f,
-    .approach_damping_gain = 0.50f,
+    .approach_damping_gain = 0.55f,
     .far_damping_gain = 0.35f
 };
 
@@ -164,10 +166,10 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
         .protocol.dji.invert_command = true,
         .motor_id = 5, .direction = 1, .role = MOTOR_ROLE_GIMBAL_YAW,
         .limits.gm6020 = {.angle_max = 8191.0f, .initial_angle = -1.0f},
-        .feedforward = {.velocity_gain = 95.0f, .bias = 0.0f, .output_max = 6000.0f},
+        .feedforward = {.velocity_gain = 100.0f, .bias = 0.0f, .output_max = 6000.0f},
         .yaw_control = &s_yaw_control,
-        .pid_outer = {0.10f, 0.0f, 0.0f, 80.0f, 0.0f},
-        .pid_inner = {240.0f, 320.0f, 0.0f, 12000.0f, 4500.0f}
+        .pid_outer = {0.14f, 0.0f, 0.0f, 80.0f, 0.0f},
+        .pid_inner = {340.0f, 750.0f, 0.0f, 12000.0f, 6500.0f}
     },
     {
         DJI_GM(CAN_CHANNEL_2, SENTRY_SMALL_YAW_ID, GM6020_COMMAND_VOLTAGE),
