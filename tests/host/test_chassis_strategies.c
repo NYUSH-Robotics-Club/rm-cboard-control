@@ -1,8 +1,9 @@
-/* Synthetic geometry tests; none of these dimensions are real vehicle defaults. */
+/* Synthetic omni geometry and the configured two-module sentry. */
 #include <assert.h>
 #include <math.h>
 #include <string.h>
 #include "chassis_strategy.h"
+#include "sentry_swerve.h"
 
 static OmniChassisConfig fixture(void)
 {
@@ -24,8 +25,87 @@ static void expect_zero(const ChassisKinematicsOutput *o)
     assert(o->drive_count == 0 && o->steer_count == 0);
     for (unsigned i=0; i<4; ++i) near(o->drive_speed[i], 0);
 }
+static void test_swerve(void)
+{
+    SwerveChassisConfig cfg = *g_robot_config_sentry_swerve.swerve;
+    ChassisKinematicsInput in = {.swerve = &cfg, .max_drive_speed = 3000};
+    ChassisKinematicsOutput out;
+    const ChassisStrategy *strategy = SwerveChassisStrategy_Get();
+    assert(strategy->implemented && !strcmp(strategy->name, "sentry-diagonal-swerve"));
+    in.vx = .079f;
+    assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
+    assert(out.drive_count == 2 && out.steer_count == 2);
+    near(out.drive_speed[0], 0); near(out.steer_angle[1], 6530);
+    in.vx = -1;
+    assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
+    near(out.drive_speed[1], -3000); near(out.steer_angle[0], 1084);
+    in.steer_feedback_valid[0] = true;
+    in.steer_current_ticks[0] = 5180;
+    assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
+    near(out.drive_speed[1], 3000); near(out.steer_angle[1], 2434);
+    in.steer_feedback_valid[0] = false;
+    in.vx = 0; in.vy = 1;
+    assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
+    near(out.steer_angle[0], 3132); near(out.steer_angle[1], 386);
+    float x, y, z;
+    assert(SwerveChassis_EstimateBodyVelocity(&cfg, out.drive_speed, out.steer_angle, &x, &y, &z));
+    near(x, 0); near(y, 1); near(z, 0);
+    in.wz = -2;
+    assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
+    near(out.drive_speed[0], -2500); near(out.steer_angle[1], 4482);
+    assert(SwerveChassis_EstimateBodyVelocity(&cfg, out.drive_speed, out.steer_angle, &x, &y, &z));
+    near(x, 0); near(y, 0); near(z, -1);
+    in.spin_mode = true;
+    assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
+    near(out.drive_speed[0], 3000);
+    in.vy = .15f;
+    assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
+    near(out.drive_speed[0], -2500);
+    cfg.enable_spin_translate_mix = true;
+    in.vx = 0; in.vy = 0; in.wz = 1;
+    assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
+    near(out.steer_angle[0], 1084 + 2048); near(out.steer_angle[1], 6530 - 2048);
+    near(out.drive_speed[0], 2500); near(out.drive_speed[1], 2500);
+    assert(SwerveChassis_EstimateBodyVelocity(&cfg, out.drive_speed, out.steer_angle, &x, &y, &z));
+    near(x, 0); near(y, 0); near(z, 1);
+
+    /* Lateral translation adds to A's tangent and opposes B's. */
+    in.vy = 1; in.max_drive_speed = 1000;
+    assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
+    near(fabsf(out.drive_speed[0]), 1000); near(fabsf(out.drive_speed[1]), 850000.0f / 4150);
+    assert(SwerveChassis_EstimateBodyVelocity(&cfg, out.drive_speed, out.steer_angle, &x, &y, &z));
+    near(x, 0); near(y, .55f * 1000 / 4150); near(z, 1000.0f / 4150);
+
+    /* A reversed target adds a full turn and can round up to 16384. */
+    cfg.modules[0].steer_init_ticks = nextafterf(8192.0f, 0.0f);
+    in.spin_mode = false; in.vx = -1; in.vy = 0; in.wz = 0;
+    assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
+    assert(out.steer_angle[0] >= 0 && out.steer_angle[0] < 8192);
+    cfg = *g_robot_config_sentry_swerve.swerve;
+    in.steer_feedback_valid[1] = true;
+    in.steer_current_ticks[1] = INFINITY;
+    assert(strategy->compute(&in, &out) != ROBOT_STATUS_OK); expect_zero(&out);
+    in.steer_feedback_valid[1] = false;
+    in.vx = NAN;
+    assert(strategy->compute(&in, &out) != ROBOT_STATUS_OK); expect_zero(&out);
+    in.vx = 1;
+    for (unsigned i = 0; i < 6; ++i) {
+        cfg = *g_robot_config_sentry_swerve.swerve;
+        switch (i) {
+            case 0: cfg.modules[1].steer_motor_id = cfg.modules[0].drive_motor_id; break;
+            case 1: cfg.modules[0].steer_init_ticks = 8192; break;
+            case 2: cfg.modules[1].spin_drive_sign = 0; break;
+            case 3: cfg.steer_ccw_sign = 2; break;
+            case 4: cfg.spin_drive_rpm = NAN; break;
+            case 5: cfg.steer_alignment_timeout_ms = 0; break;
+        }
+        assert(strategy->compute(&in, &out) != ROBOT_STATUS_OK); expect_zero(&out);
+    }
+}
+
 int main(void)
 {
+    test_swerve();
     const ChassisStrategy *mecanum = MecanumChassisStrategy_Get();
     ChassisKinematicsInput in = {.vx=1, .max_drive_speed=100};
     ChassisKinematicsOutput out;
@@ -33,8 +113,8 @@ int main(void)
     assert(mecanum->compute(&in, &out) == ROBOT_STATUS_OK);
     for (unsigned i=0; i<4; ++i) near(out.drive_speed[i], 50);
     const ChassisStrategy *swerve = SwerveChassisStrategy_Get();
-    assert(swerve->execution == CHASSIS_EXECUTION_LEGACY_CONTROLLER);
-    assert(swerve->compute(&in, &out) == ROBOT_STATUS_UNSUPPORTED);
+    assert(swerve->execution == CHASSIS_EXECUTION_KINEMATICS);
+    assert(swerve->compute(&in, &out) == ROBOT_STATUS_NOT_READY);
     const ChassisStrategy *omni = OmniChassisStrategy_Get();
     assert(omni->implemented && omni->execution == CHASSIS_EXECUTION_KINEMATICS);
     assert(omni->compute(&in, &out) == ROBOT_STATUS_NOT_READY);

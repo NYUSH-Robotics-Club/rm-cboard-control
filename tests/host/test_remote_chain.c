@@ -7,10 +7,12 @@
 #include "nyush_remote.h"
 #include "message_center.h"
 #include "cmd_controller.h"
+#include "vision_comm.h"
 #include "command_router.h"
 #include "logger.h"
 #include "motor_service.h"
 #include "robot_config.h"
+#include "sentry_swerve.h"
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -22,13 +24,32 @@ UART_HandleTypeDef huart3 = { .Instance=&test_uart, .hdmarx=&hdma_usart3_rx };
 static uint32_t now_ms;
 static bool can_armed = true;
 static bool can_ready = true;
+static bool bridge_valid;
+static float cmd_vx;
+void VisionComm_SetSentryCommandTelemetry(float vx, float vy, float wz)
+{ cmd_vx = vx; (void)vy; (void)wz; }
+static SentryBridgeCommand bridge_command;
+bool VisionComm_GetSentryCommand(SentryBridgeCommand *command)
+{
+    if (command) *command = bridge_command;
+    return bridge_valid;
+}
 static ChassisFollowConfig follow;
 static RobotConfig_t robot;
 static MotorSnapshot yaw_snapshot;
 static RobotStatus yaw_status = ROBOT_STATUS_OK;
 const RobotConfig_t *RobotConfig_Get(void) { return &robot; }
 uint8_t MotorService_FindByRole(MotorRole_e role, uint8_t *ids, uint8_t count)
-{ assert(role == MOTOR_ROLE_GIMBAL_YAW && count >= 1); ids[0] = 5; return 1; }
+{
+    assert(role == MOTOR_ROLE_GIMBAL_YAW && count >= 1);
+    for (unsigned i = 0; i < robot.total_motor_count; ++i) {
+        if (robot.motor_configs[i].role == role) {
+            ids[0] = robot.motor_configs[i].motor_id;
+            return 1;
+        }
+    }
+    return 0;
+}
 const MotorConfig_t *MotorService_GetConfig(uint8_t id)
 {
     for (unsigned i = 0; i < robot.total_motor_count; ++i)
@@ -36,7 +57,7 @@ const MotorConfig_t *MotorService_GetConfig(uint8_t id)
     return NULL;
 }
 RobotStatus MotorService_GetSnapshot(uint8_t id, MotorSnapshot *snapshot)
-{ assert(id == 5); *snapshot = yaw_snapshot; return yaw_status; }
+{ assert(MotorService_GetConfig(id)->role == MOTOR_ROLE_GIMBAL_YAW); *snapshot = yaw_snapshot; return yaw_status; }
 void BspCan_Service(uint32_t now) { (void)now; }
 bool BspCan_OutputsArmed(void) { return can_armed; }
 bool BspCan_RecoveryReady(uint32_t now) { (void)now; return can_ready; }
@@ -44,6 +65,7 @@ bool BspCan_TryArm(uint32_t now) { (void)now; can_armed = can_ready; return can_
 static HAL_UART_RxEventTypeTypeDef event_type;
 static ChassisCmd chassis;
 static GimbalCmd gimbal;
+static ShootCmd shooter;
 uint32_t HAL_GetTick(void) { return now_ms; }
 uint32_t BspTime_NowMs(void) { return now_ms; }
 HAL_UART_RxEventTypeTypeDef HAL_UARTEx_GetRxEventType(UART_HandleTypeDef *h)
@@ -72,7 +94,8 @@ static void on_command(const MsgEvent *event, void *user)
 {
     (void)user;
     if (event->topic == TOPIC_CHASSIS_CMD) memcpy(&chassis,event->data,sizeof(chassis));
-    else memcpy(&gimbal,event->data,sizeof(gimbal));
+    else if (event->topic == TOPIC_GIMBAL_CMD) memcpy(&gimbal,event->data,sizeof(gimbal));
+    else if (event->topic == TOPIC_SHOOT_CMD) memcpy(&shooter,event->data,sizeof(shooter));
 }
 static void receive(const uint8_t *bytes, uint16_t size)
 {
@@ -97,6 +120,7 @@ int main(void)
     remote_control_init();
     MsgCenter_Subscribe(TOPIC_CHASSIS_CMD,on_command,0);
     MsgCenter_Subscribe(TOPIC_GIMBAL_CMD,on_command,0);
+    MsgCenter_Subscribe(TOPIC_SHOOT_CMD,on_command,0);
     CmdController_Task(0);
     MsgCenter_Dispatch();
     assert(!chassis.enabled && !gimbal.enabled);
@@ -228,5 +252,202 @@ int main(void)
     assert(gimbal.trace.rc_dispatch_ms == now_ms && gimbal.trace.route_ms == now_ms);
     now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
     assert(gimbal.trace.rc_sequence == old_rc_seq + 1 && gimbal.trace.route_sequence == old_route_seq + 2);
+    /* Nav2 uses the same gimbal-forward frame as RC follow mode. Its override
+     * must rotate with fresh encoder feedback in every switch position. */
+    follow.yaw_ccw_sign = g_robot_config_infantry_standard.chassis_follow->yaw_ccw_sign;
+    bridge_valid = true;
+    bridge_command = (SentryBridgeCommand){.vx=0.25f, .vy=-0.2f, .wz=0.3f};
+    remote.rc.s[0] = RC_SW_DOWN;
+    remote.rc.ch[0] = remote.rc.ch[2] = remote.rc.ch[3] = remote.rc.ch[4] = 0;
+    const int8_t switches[] = {RC_SW_DOWN, RC_SW_MID, RC_SW_UP};
+    const float nav_positions[] = {forward, fmodf(forward+2048,8192),
+                                   fmodf(forward+6144,8192), fmodf(forward+4096,8192)};
+    const float nav_expected[][2] = {{0.25f,-0.2f}, {0.2f,0.25f},
+                                     {-0.2f,-0.25f}, {-0.25f,0.2f}};
+    for (unsigned p = 0; p < 4U; ++p) {
+        yaw_snapshot.position = nav_positions[p];
+        for (unsigned i = 0; i < 3U; ++i) {
+            remote.rc.s[1] = switches[i];
+            now_ms += 4;
+            yaw_snapshot.feedback_timestamp_ms = now_ms;
+            MsgCenter_Publish(TOPIC_RC_UPDATE, &remote, sizeof(remote));
+            MsgCenter_Dispatch(); CmdController_Task(now_ms); MsgCenter_Dispatch();
+            assert(chassis.enabled && fabsf(chassis.vx-nav_expected[p][0])<0.0001f);
+            assert(fabsf(chassis.vy-nav_expected[p][1])<0.0001f &&
+                   fabsf(chassis.wz-0.3f)<1e-6f);
+        }
+    }
+    /* The spin switch must not retain its RC spin command when Nav2 loses
+     * valid gimbal orientation. A manual down-mode stick still takes priority. */
+    now_ms += 21;
+    CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(!chassis.enabled && chassis.vx == 0 && chassis.vy == 0 && chassis.wz == 0);
+    yaw_snapshot.feedback_timestamp_ms = now_ms;
+    yaw_snapshot.feedback_valid = false;
+    CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(!chassis.enabled);
+    yaw_snapshot.feedback_valid = true;
+    yaw_snapshot.position = forward;
+    CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(chassis.enabled && fabsf(chassis.vx-0.25f)<1e-6f);
+    remote.rc.s[1] = RC_SW_DOWN;
+    remote.rc.ch[3] = 330;
+    now_ms += 4;
+    MsgCenter_Publish(TOPIC_RC_UPDATE, &remote, sizeof(remote));
+    MsgCenter_Dispatch(); CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(chassis.enabled && fabsf(chassis.vx-0.5f)<1e-6f);
+    remote.rc.ch[3] = 0;
+    remote.rc.ch[4] = 120;
+    now_ms += 4;
+    MsgCenter_Publish(TOPIC_RC_UPDATE, &remote, sizeof(remote));
+    MsgCenter_Dispatch(); CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(chassis.enabled && fabsf(chassis.vx)<1e-6f);
+    remote.rc.ch[4] = 0;
+    now_ms += 4;
+    MsgCenter_Publish(TOPIC_RC_UPDATE, &remote, sizeof(remote));
+    MsgCenter_Dispatch(); CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(chassis.enabled && fabsf(chassis.vx-0.25f)<1e-6f);
+    bridge_command.vx = 2.0f;
+    now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(!chassis.enabled);
+    bridge_command.vx = 0.25f;
+    now_ms += 201; CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(!chassis.enabled); /* RC timeout wins even with a fresh bridge frame. */
+    now_ms += 4;
+    MsgCenter_Publish(TOPIC_RC_UPDATE, &remote, sizeof(remote));
+    MsgCenter_Dispatch();
+    can_armed = false;
+    CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(!chassis.enabled); /* CAN disarm wins over Nav2. */
+    can_armed = true;
+    /* Only the bounded, live bridge scan may replace neutral RC yaw. The
+     * configured manual rate is 1200*0.3 = 360 deg/s at normalized 1. */
+    bridge_command = (SentryBridgeCommand){
+        .control_flags = 0x01U | 0x04U | 0x20U, .scan_yaw_rate_deg_s = 60.0f};
+    now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(fabsf(gimbal.yaw_rate - 60.0f/360.0f) < 1e-5f);
+    assert(fabsf(gimbal.yaw_speed_cap_rpm - 10.0f) < 1e-5f);
+    bridge_command.scan_yaw_rate_deg_s = -60.0f;
+    now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(fabsf(gimbal.yaw_rate + 60.0f/360.0f) < 1e-5f);
+    bridge_command.control_flags |= 0x80U;
+    bridge_command.scan_yaw_rate_deg_s = 120.0f;
+    now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(fabsf(gimbal.yaw_rate - 120.0f/360.0f) < 1e-5f);
+    assert(fabsf(gimbal.yaw_speed_cap_rpm - 20.0f) < 1e-5f);
+    bridge_command.control_flags &= (uint8_t)~0x80U;
+    bridge_command.control_flags &= (uint8_t)~0x20U;
+    now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(fabsf(gimbal.yaw_rate) < 1e-5f); /* ordinary vision flags cannot scan */
+    assert(gimbal.yaw_speed_cap_rpm == 0.0f);
+    NavBridgeConfig nav = *robot.nav_bridge;
+    nav.allow_bt_scan = true;
+    robot.nav_bridge = &nav;
+    now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(gimbal.yaw_speed_cap_rpm == 20.0f);
+    nav.allow_reloc_scan = false;
+    bridge_command.control_flags |= 0x80U;
+    now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(gimbal.yaw_rate == 0 && gimbal.yaw_speed_cap_rpm == 0);
+    bridge_command.control_flags |= 0x20U;
+    now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(gimbal.yaw_rate == 0 && gimbal.yaw_speed_cap_rpm == 0);
+    bridge_command.control_flags &= (uint8_t)~0x80U;
+    nav.allow_reloc_scan = true;
+    nav.allow_bt_scan = false;
+    bridge_command.control_flags |= 0x20U;
+    remote.rc.ch[0] = -330;
+    now_ms += 4;
+    MsgCenter_Publish(TOPIC_RC_UPDATE, &remote, sizeof(remote));
+    MsgCenter_Dispatch(); CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(fabsf(gimbal.yaw_rate - 0.5f) < 1e-5f);
+    assert(gimbal.yaw_speed_cap_rpm == 0.0f);
+    remote.rc.ch[0] = 0;
+    now_ms += 4;
+    MsgCenter_Publish(TOPIC_RC_UPDATE, &remote, sizeof(remote));
+    MsgCenter_Dispatch(); CmdController_Task(now_ms); MsgCenter_Dispatch();
+    remote.rc.ch[1] = 330;
+    now_ms += 4;
+    MsgCenter_Publish(TOPIC_RC_UPDATE, &remote, sizeof(remote));
+    MsgCenter_Dispatch(); CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(fabsf(gimbal.yaw_rate) < 1e-5f); /* manual pitch suppresses scan */
+    remote.rc.ch[1] = 0;
+    now_ms += 4;
+    MsgCenter_Publish(TOPIC_RC_UPDATE, &remote, sizeof(remote));
+    MsgCenter_Dispatch(); CmdController_Task(now_ms); MsgCenter_Dispatch();
+    bridge_command.control_flags |= 0x02U; /* explicit stop */
+    now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(fabsf(gimbal.yaw_rate) < 1e-5f);
+    bridge_command.control_flags &= (uint8_t)~0x02U;
+    bridge_command.scan_yaw_rate_deg_s = 121.0f; /* over the firmware cap */
+    now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(fabsf(gimbal.yaw_rate) < 1e-5f);
+    remote.rc.s[1] = RC_SW_UP;
+    bridge_command.scan_yaw_rate_deg_s = 60.0f;
+    now_ms += 4;
+    MsgCenter_Publish(TOPIC_RC_UPDATE, &remote, sizeof(remote));
+    MsgCenter_Dispatch(); CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(fabsf(gimbal.yaw_rate) < 1e-5f); /* spin hold owns yaw */
+    /* A dedicated Odin keepalive permits navigation with no RC. A scan
+     * keepalive permits gimbal yaw but must not turn on chassis translation. */
+    now_ms += 201;
+    bridge_command = (SentryBridgeCommand){.control_flags = 0x40U, .vx = 0.25f};
+    yaw_snapshot.feedback_timestamp_ms = now_ms;
+    CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(chassis.enabled && fabsf(chassis.vx - 0.25f) < 1e-5f);
+    assert(cmd_vx == chassis.vx);
+    assert(gimbal.enabled && !gimbal.vision_valid && gimbal.yaw_rate_memo == 0.0f);
+    assert(!shooter.friction_enabled && !shooter.feed_enabled);
+    bridge_command = (SentryBridgeCommand){
+        .control_flags = 0x01U | 0x04U | 0x20U | 0x40U,
+        .scan_yaw_rate_deg_s = 60.0f};
+    now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(!chassis.enabled);
+    assert(fabsf(gimbal.yaw_rate - 60.0f/360.0f) < 1e-5f);
+    /* Nav2 may request both translation and gimbal yaw with a distinct flag. */
+    bridge_command.control_flags |= 0x80U;
+    bridge_command.vx = 0.25f;
+    bridge_command.scan_yaw_rate_deg_s = 120.0f;
+    yaw_snapshot.feedback_timestamp_ms = now_ms + 4;
+    now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(chassis.enabled && fabsf(chassis.vx - 0.25f) < 1e-5f);
+    assert(cmd_vx == chassis.vx);
+    assert(fabsf(chassis.wz) < 1e-5f);
+    assert(fabsf(gimbal.yaw_rate - 120.0f/360.0f) < 1e-5f);
+    assert(fabsf(gimbal.yaw_speed_cap_rpm - 20.0f) < 1e-5f);
+    bridge_valid = false;
+    now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(!chassis.enabled && !gimbal.enabled);
+    /* CAN may also re-arm with the RC absent, but only after a stable,
+     * fresh Odin keepalive that requests zero chassis velocity. */
+    can_armed = false;
+    bridge_valid = true;
+    bridge_command = (SentryBridgeCommand){.control_flags = 0x40U, .vx = 0.25f};
+    for (unsigned i = 0; i < 5; ++i) {
+        now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
+        assert(!can_armed);
+    }
+    bridge_command.vx = 0.0f;
+    for (unsigned i = 0; i <= 125; ++i) {
+        now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
+        if (i < 125) assert(!can_armed);
+    }
+    assert(can_armed && !gimbal.enabled && !chassis.enabled);
+    now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(gimbal.enabled && !chassis.enabled);
+
+    /* Exercise the same controller with the actual sentry yaw ID, sign and scan policy. */
+    robot = g_robot_config_sentry_swerve;
+    bridge_command = (SentryBridgeCommand){.vx=.5f, .control_flags=0x45U, .scan_yaw_rate_deg_s=60};
+    now_ms += 4;
+    yaw_snapshot.position = 5736 + 2048;
+    yaw_snapshot.feedback_timestamp_ms = now_ms;
+    CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(chassis.enabled && !chassis.spin_mode && fabsf(chassis.vy + .5f) < 1e-5f);
+    assert(gimbal.yaw_speed_cap_rpm == 10 && !shooter.friction_enabled && !shooter.feed_enabled);
+    robot.nav_bridge = NULL;
+    now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(!gimbal.enabled && !chassis.enabled);
+    bridge_valid = false;
     puts("nyush remote chain: PASS (original registry/decoder/daemon, source provenance, TC/IDLE, snapshot, BUSY retry without abort, command mapping, loss, error and reconnection)");
 }

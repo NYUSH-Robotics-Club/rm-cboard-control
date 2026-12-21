@@ -12,7 +12,7 @@ IMU 校准、应用订阅和通信启动。完成后调用 `RobotRtos_Start()`�
 ```text
 每轮（完成后等待两次 1 ms tick，沿用旧 HAL_Delay(1) 的等待语义）
   gyro_data_update
-  -> AppRuntime_Step（当前没有注册可选模块）
+  -> AppRuntime_Step（vision_bridge 仅在初始化时订阅）
   -> CmdController_Task
   -> MsgCenter_Dispatch
        -> chassis / gimbal / shooter 回调
@@ -91,7 +91,7 @@ flowchart LR
 反向反馈是 `bsp/can -> CAN_Manager -> TOPIC_CAN_RX -> 厂商 adapter -> snapshot`；
 DJI 还会发布旧的标准电机反馈主题供兼容驱动使用。
 
-命令入口记录最后一次 RC 更新；200 ms 没有新帧时，路由器统一发布禁用命令。
+命令入口记录最后一次 RC 更新；200 ms 没有新帧时禁用遥控。仅新鲜的 [SX 自主保活](../guides/sentry-bridge.md) 可在此时接管，发射仍禁用。
 小陀螺 yaw 目标按真实毫秒差积分，不依赖控制任务恰好运行在某个固定频率。
 
 ## 5. 新增 application 功能
@@ -114,7 +114,7 @@ DJI 还会发布旧的标准电机反馈主题供兼容驱动使用。
 | 类型 | 状态 | 修改位置 |
 |---|---|---|
 | 麦轮 | 策略保留，现有车型未选择 | `adapters/chassis/mecanum_chassis_strategy.c` |
-| 现有舵轮 | 保留双舵电机哨兵实现 | `application/chassis/sentry_controller.c` |
+| 现有舵轮 | 哨兵双驱动、双转向 | `adapters/chassis/swerve_chassis_strategy.c`、`application/chassis/sentry_controller.c` |
 | 全向轮 | 当前步兵使用，轮序 2/1/4/3 | `adapters/chassis/omni_chassis_strategy.c` |
 
 通用四模块舵轮还缺模块坐标、零位、轮半径、减速比和反转策略。没有这些资料时
@@ -147,7 +147,7 @@ DJI 还会发布旧的标准电机反馈主题供兼容驱动使用。
 `DISABLED` 看反馈，再用极小开环命令核对方向和急停，最后才调 PID。
 
 当前通用 adapter 可用于走 `MotorService_CommandConfigured()` 的驱动/发射角色；
-现有云台和哨兵转向仍读取 DJI `MotorContext_t` 的内部状态，尚不能只换配置就改成
+现有云台仍读取 DJI `MotorContext_t` 的内部状态，尚不能只换配置就改成
 DM、本末或瓴控。这是已记录的兼容债务，不能宣称全角色无条件互换。
 
 ## 8. 云台上电与视觉
@@ -197,9 +197,8 @@ cmake --build build/sentry --parallel
 - 消息队列满会覆盖旧消息，已提供覆盖和批次上限统计；
   仍须通过实际负载判断是否丢失重要状态。
 - 新电机只有协议与主机测试，没有具体型号配置和实车结果。
-- 云台和哨兵转向的控制状态仍绑定 DJI 旧上下文，新厂商目前主要兼容统一电机
+- 云台控制状态仍绑定 DJI 旧上下文，新厂商目前主要兼容统一电机
   服务和可配置的驱动/发射路径。
 - 通用四模块舵轮几何、Jetson 新协议与摄像头标定仍未知；当前步兵全向轮
   几何已配置，实际方向和带载行为仍须实车验证。
-- gimbal/sentry 仍保留少量 DJI 旧状态读取，是后续兼容债务。
 - 构建、主机回归与板上验证结果应按本次源码和产物分别记录。

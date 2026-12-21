@@ -6,7 +6,9 @@
 #include <string.h>
 
 #include "command_router.h"
-#include "legacy_vision_bridge.h"
+#include "app_runtime.h"
+#include "logger.h"
+#include "sensor_messages.h"
 #include "message_center.h"
 #include "seasky_protocol.h"
 #include "vision_comm.h"
@@ -14,6 +16,33 @@
 
 static VisionTargetMessage last_target;
 static unsigned target_count;
+static uint32_t now;
+uint32_t BspTime_NowMs(void) { return now; }
+
+static unsigned seasky_sent, st_sent;
+void Logger_Log(LogTag_t t, LogLevel_t l, const char *f, ...) { (void)t; (void)l; (void)f; }
+bool BspUsb_Write(const uint8_t *data, uint16_t length)
+{
+    if (length == SENTRY_BRIDGE_ST_SIZE) {
+        float cmd, real;
+        memcpy(&cmd, data+2, sizeof(cmd));
+        memcpy(&real, data+14, sizeof(real));
+        assert(data[0] == 'S' && data[1] == 'T' && cmd == .5f && real == .25f);
+        ++st_sent;
+    } else {
+        assert(length == 22 && data[0] == 0xA5);
+        ++seasky_sent;
+    }
+    return true;
+}
+
+static void imu_tick(void)
+{
+    SensorData sensor = {0};
+    now += 10;
+    MsgCenter_Publish(TOPIC_IMU_UPDATE, &sensor, sizeof(sensor));
+    MsgCenter_Dispatch();
+}
 
 static void capture_target(const MsgEvent *event, void *user_data)
 {
@@ -34,7 +63,8 @@ int main(void)
 {
     MsgEvent queue[16];
     MsgCenter_Init(queue, 16);
-    assert(LegacyVisionBridge_Init() == ROBOT_STATUS_OK);
+    VisionComm_Init();
+    assert(AppRuntime_Init() == ROBOT_STATUS_OK);
     assert(MsgCenter_Subscribe(TOPIC_VISION_TARGET, capture_target, NULL) == 0);
 
     /* nyu-vision's packed VisionToGimbal is 2-byte "SP", mode, six floats,
@@ -96,6 +126,27 @@ int main(void)
     assert(CommandRouter_Route(&router, &input, 123, &output) == ROBOT_STATUS_NOT_READY);
     assert(!output.gimbal.enabled);
 
+    uint8_t stream[33 + 18] = {'S','X'};
+    VisionComm_RxCallback(stream, 33);
+    for (unsigned i = 0; i < 100; ++i) imu_tick();
+    assert(seasky_sent == 100 && st_sent == 0);
+    uint16_t crc = SentryBridge_Crc16X25(stream, 31);
+    stream[31] = (uint8_t)crc;
+    stream[32] = (uint8_t)(crc >> 8);
+    memcpy(stream+33, packet, 18);
+    SentryBridgeCommand command;
+    VisionComm_RxCallback(stream, 1);
+    assert(!VisionComm_GetSentryCommand(&command));
+    VisionComm_RxCallback(stream+1, sizeof(stream)-1);
+    dispatch_vision();
+    assert(VisionComm_GetSentryCommand(&command) && target_count == 2);
+    VisionComm_SetSentryCommandTelemetry(.5f, 0, 0);
+    VisionComm_SetSentryMeasuredVelocity(.25f, 0, 0);
+    for (unsigned i = 1; i <= 100; ++i) {
+        imu_tick();
+        assert(st_sent == i/2 && seasky_sent == 100 + (i+1)/2);
+        assert(VisionComm_GetSentryCommand(&command) == (i <= 25));
+    }
     puts("vision link simulation: PASS (SP rejected; Seasky routed; CRC, timeout, invalid and RC loss safe)");
     return 0;
 }

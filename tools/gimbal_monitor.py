@@ -5,6 +5,7 @@ Only the host writes files. The target stays running; unknown snapshot versions,
 image mismatches and read failures stop the monitor without changing motor state.
 """
 import argparse
+from contextlib import contextmanager
 import csv
 import datetime as dt
 import json
@@ -81,7 +82,7 @@ def read_snapshot(client, symbols, dump_path=None):
     return decode_snapshot(data, sequence, tick)
 
 
-def local_image(elf, gcc, directory):
+def local_image(elf, gcc, directory, symbol='g_gimbal_monitor', sizes=SNAPSHOT_SIZES.values()):
     """Extract symbol addresses and image from this ELF, never from old offsets."""
     suffix = '.exe' if os.name == 'nt' else ''
     bindir = Path(gcc).parent
@@ -91,10 +92,10 @@ def local_image(elf, gcc, directory):
     symbols = {}
     for line in output.splitlines():
         parts = line.split()
-        if len(parts) == 4 and parts[3] in ('g_gimbal_monitor', 'uwTick'):
+        if len(parts) == 4 and parts[3] in (symbol, 'uwTick'):
             symbols[parts[3]] = (int(parts[0], 16), int(parts[1], 16))
-    if symbols.get('g_gimbal_monitor', (0, 0))[1] not in SNAPSHOT_SIZES.values() or symbols.get('uwTick', (0, 0))[1] != 4:
-        raise fw.Failure('ELF lacks a supported monitor. Build and flash the monitor firmware first.')
+    if symbols.get(symbol, (0, 0))[1] not in sizes or symbols.get('uwTick', (0, 0))[1] != 4:
+        raise fw.Failure(f'ELF lacks a supported {symbol} or uwTick symbol.')
     for address, size in symbols.values():
         if not 0x20000000 <= address < address+size <= 0x20020000 or address % 4:
             raise fw.Failure('Monitor symbols are outside aligned STM32F407 SRAM')
@@ -208,6 +209,39 @@ def display(sample, rate, skipped, csv_path):
     print(('\033[H\033[J' if sys.stdout.isatty() else '')+'\n'.join(lines), flush=True)
 
 
+@contextmanager
+def readonly_session(executable, serial, expected, directory, log):
+    """Connect to a running target and verify Flash before yielding a Tcl client."""
+    with socket.socket() as port_socket:
+        port_socket.bind(('127.0.0.1', 0))
+        port = port_socket.getsockname()[1]
+    process = subprocess.Popen(openocd_command(executable, serial, port), stdout=log, stderr=subprocess.STDOUT)
+    sock = None
+    try:
+        deadline = time.monotonic()+10
+        while sock is None:
+            if process.poll() is not None or time.monotonic() >= deadline:
+                raise fw.Failure(f'OpenOCD failed to start; see {log.name}')
+            try:
+                sock = socket.create_connection(('127.0.0.1', port), timeout=0.2)
+            except OSError:
+                time.sleep(0.05)
+        sock.settimeout(10)
+        client = TclClient(sock)
+        verify_image_readonly(client, expected, directory)
+        yield client
+    finally:
+        if sock is not None:
+            sock.close()
+        # Killing the host server does not issue target halt/reset/resume.
+        process.terminate()
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
 def monitor(args):
     cfg = fw.load_config()
     gcc = fw.discover(cfg, 'gcc')
@@ -231,23 +265,7 @@ def monitor(args):
         csv_path.parent.mkdir(parents=True, exist_ok=True)
         # Exclusive files preserve older recordings, including a failed connection log.
         with csv_path.open('x', newline='', encoding='utf-8') as csv_file, csv_path.with_suffix('.openocd.log').open('x', encoding='utf-8') as log:
-            with socket.socket() as port_socket:
-                port_socket.bind(('127.0.0.1', 0))
-                port = port_socket.getsockname()[1]
-            process = subprocess.Popen(openocd_command(executable, serial, port), stdout=log, stderr=subprocess.STDOUT)
-            sock = None
-            try:
-                deadline = time.monotonic()+10
-                while sock is None:
-                    if process.poll() is not None or time.monotonic() >= deadline:
-                        raise fw.Failure(f'OpenOCD failed to start; see {csv_path.with_suffix(".openocd.log")}')
-                    try:
-                        sock = socket.create_connection(('127.0.0.1', port), timeout=0.2)
-                    except OSError:
-                        time.sleep(0.05)
-                sock.settimeout(10)
-                client = TclClient(sock)
-                verify_image_readonly(client, expected, directory)
+            with readonly_session(executable, serial, expected, directory, log) as client:
                 client.call(f'adapter speed {args.swd_khz}')
                 with csv_path.with_suffix('.json').open('x', encoding='utf-8') as metadata:
                     json.dump({'elf': str(elf), 'elf_sha256': fw.sha256(elf),
@@ -288,16 +306,6 @@ def monitor(args):
                     elif time.monotonic()-last_good > 2:
                         raise fw.Failure('No coherent callback snapshot for 2 seconds; MCU may not be dispatching')
                     time.sleep(max(0, 1/args.hz-(time.monotonic()-iteration)))
-            finally:
-                if sock is not None:
-                    sock.close()
-                # Killing the host server does not issue target halt/reset/resume.
-                process.terminate()
-                try:
-                    process.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
 
 
 def main(argv=None):

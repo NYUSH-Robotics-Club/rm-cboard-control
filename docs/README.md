@@ -23,6 +23,7 @@
 - [启动顺序](guides/boot-sequence.md)
 - [RTT 和串口日志](guides/logger-guide.md)、[云台监控](gimbal-monitor.md)
 - [消息中心](protocols/message-center.md)、[现行 Seasky 视觉协议](protocols/seasky-vision.md)
+- [导航与视觉共用 USB CDC](guides/sentry-bridge.md)
 - [视觉诊断与 Jetson 接口边界](guides/vision-diagnostics.md)
 - [CAN 与电机协议说明](tutorials/can.md)
 

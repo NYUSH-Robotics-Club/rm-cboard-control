@@ -71,7 +71,7 @@ Src/usbd_cdc_if.c
 `SensorData.g_gz`、`g_gx`、`g_gy`，即原始陀螺仪 Z/X/Y 角速度（rad/s）。
 它们不是云台姿态角，不能用作视觉解算的历史姿态或闭环角度反馈。视觉模块订阅
 `TOPIC_IMU_UPDATE`，并以 `vision_comm.c` 中固定的 10 ms 间隔尝试发送，因此
-标称约 100 Hz；实际频率受 IMU 发布频率、控制任务耗时和 USB busy 状态影响。
+默认约 100 Hz，收到首个有效 [SX](../guides/sentry-bridge.md) 后与 ST 交替，各约 50 Hz；实际频率受 IMU 发布频率、控制任务耗时和 USB busy 状态影响。
 
 当前实现有两个必须注意的兼容问题：
 

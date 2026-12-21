@@ -1,0 +1,153 @@
+/* Real message callbacks and cascades, simulated clock and motor service. */
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include "chassis_controller.h"
+#include "control_messages.h"
+#include "message_center.h"
+#include "motor_service.h"
+#include "robot_config.h"
+
+static RobotConfig_t robot;
+static MotorConfig_t motors[9];
+static SwerveChassisConfig geometry;
+static uint32_t now;
+static bool armed;
+static int16_t output[16];
+static float measured;
+static MsgEvent queue[32];
+
+uint32_t BspTime_NowMs(void) { return now; }
+uint32_t BspTime_NowUs(void) { return now * 1000U; }
+void BspTime_DelayMs(uint32_t ms) { now += ms; }
+bool BspCan_OutputsArmed(void) { return armed; }
+const RobotConfig_t *RobotConfig_Get(void) { return &robot; }
+const MotorConfig_t *MotorService_GetConfig(uint8_t id)
+{
+    for (unsigned i = 0; i < 9; ++i)
+        if (motors[i].motor_id == id) return &motors[i];
+    return NULL;
+}
+int16_t MotorDriver_GetCommandLimit(uint8_t id) { return id >= 5 ? 500 : 12000; }
+RobotStatus MotorService_CommandCurrent(uint8_t id, int16_t value)
+{
+    assert(id >= 3 && id <= 6);
+    output[id] = value;
+    return ROBOT_STATUS_OK;
+}
+RobotStatus MotorService_CommandConfigured(uint8_t id, float target, int16_t value)
+{
+    assert(isfinite(target));
+    return MotorService_CommandCurrent(id, value);
+}
+void VisionComm_SetSentryMeasuredVelocity(float x, float y, float z)
+{
+    measured = x;
+    assert(isfinite(y) && isfinite(z));
+}
+
+static void init(void)
+{
+    MsgCenter_Init(queue, 32);
+    ChassisApp_Init();
+    memset(output, 1, sizeof(output));
+}
+
+static void feedback(unsigned omit, uint16_t a)
+{
+    for (unsigned i = 0; i < 2; ++i) {
+        MotorFeedbackEvent d = {.id = 4-i, .tick_ms = now, .speed = 300, .current = 25};
+        GM6020FeedbackEvent s = {.id = 5+i, .angle = i ? 6530 : a, .tick_ms = now};
+        if (d.id != omit) MsgCenter_Publish(TOPIC_MOTOR_FEEDBACK, &d, sizeof(d));
+        if (s.id != omit) MsgCenter_Publish(TOPIC_GM6020_FEEDBACK, &s, sizeof(s));
+    }
+    MsgCenter_Dispatch();
+}
+
+static void command(bool enabled, float vx)
+{
+    ChassisCmd cmd = {.enabled = enabled, .vx = vx};
+    MsgCenter_Publish(TOPIC_CHASSIS_CMD, &cmd, sizeof(cmd));
+    MsgCenter_Dispatch();
+}
+
+static void stopped(void)
+{
+    const ChassisController *c = ChassisApp_GetController();
+    for (unsigned id = 3; id <= 6; ++id) assert(output[id] == 0);
+    assert(!c->running && !c->speed_pids[0].output && !c->current_pids[0].output);
+    assert(!c->steer_pids[0].output && !c->steer_speed_pids[0].output);
+}
+
+int main(void)
+{
+    robot = g_robot_config_sentry_swerve;
+    geometry = *robot.swerve;
+    robot.swerve = &geometry;
+    memcpy(motors, robot.motor_configs, sizeof(motors));
+    robot.motor_configs = motors;
+    motors[0].pid_inner = (PIDParams_t){1, 0, 0, 5000, 0};
+    init();
+    Sentry_WaitForSteerAlignment();
+    assert(now == 0);
+    armed = true;
+    const ChassisController *c = ChassisApp_GetController();
+    for (unsigned missing = 3; missing <= 6; ++missing) {
+        init();
+        feedback(missing, 8000);
+        command(true, 1);
+        stopped();
+        feedback(0, 8000);
+        command(false, 1);
+        stopped();
+        command(true, 1);
+        assert(output[3] == 0 && output[4] == 0 && output[5] == 500);
+        assert(c->steer_pids[0].target == 0);
+        assert(fabsf(c->steer_pids[0].actual + 38 * 8192.0f / 360) < .01f);
+        for (unsigned i = 0; i < 10; ++i) {
+            feedback(0, 1084);
+            command(true, 1);
+            assert(!output[3] && !output[4]);
+        }
+        command(true, 1);
+        assert(output[3] > 0 && output[4] > 0 && c->current_loop_enabled[0]);
+        assert(c->current_pids[0].actual == 25 && fabsf(measured - .1f) < .001f);
+        command(true, 0);
+        assert(!output[3] && !output[4] && !c->current_pids[0].output);
+        now += 101;
+        feedback(missing, 1084);
+        command(true, 1);
+        stopped();
+        assert(measured == 0);
+    }
+    feedback(0, 8000);
+    command(true, 1);
+    now += geometry.steer_alignment_timeout_ms;
+    feedback(0, 8000);
+    command(true, 1);
+    command(true, 1);
+    assert(output[4] > 0);
+    armed = false;
+    command(true, 1);
+    stopped();
+    armed = true;
+    assert(motors[2].motor_id == geometry.modules[0].steer_motor_id);
+    motors[2].direction = -1;
+    init();
+    feedback(0, 8000);
+    command(true, 1);
+    stopped();
+    motors[2].direction = 1;
+    geometry.modules[0].drive_motor_id = 7;
+    init();
+    Sentry_WaitForSteerAlignment();
+    command(true, 1);
+    stopped();
+    geometry = *g_robot_config_sentry_swerve.swerve;
+    motors[0].pid_inner.output_max = NAN;
+    init();
+    command(true, 1);
+    stopped();
+    puts("sentry controller: PASS");
+}

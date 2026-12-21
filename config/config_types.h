@@ -245,6 +245,44 @@ typedef struct {
     GimbalFeedforwardConfig feedforward; /* yaw/pitch前馈；省略时全零关闭。 */
 } MotorConfig_t;
 
+#define SWERVE_MODULE_COUNT 2U
+
+typedef struct {
+    uint8_t drive_motor_id;
+    uint8_t steer_motor_id;
+    float steer_init_ticks;
+    float spin_tangent_offset_ticks;
+    float spin_drive_sign;
+} SwerveModuleConfig;
+
+typedef struct {
+    bool configured;
+    int8_t steer_ccw_sign;
+    float drive_max_rpm;
+    float spin_drive_rpm;
+    float vel_deadband;
+    float spin_to_translate_deadband;
+    float drive_output_deadband_rpm;
+    float steer_max_delta_deg;
+    float steer_deadband_deg;
+    float steer_speed_limit_rpm;
+    float steer_alignment_threshold_ticks;
+    uint32_t steer_alignment_timeout_ms;
+    uint16_t steer_alignment_stable_cycles;
+    bool enable_spin_translate_mix;
+    float spin_translate_scale;
+    SwerveModuleConfig modules[SWERVE_MODULE_COUNT];
+} SwerveChassisConfig;
+
+typedef struct {
+    bool enabled;
+    bool allow_autonomy_without_rc;
+    bool allow_reloc_scan;
+    bool allow_bt_scan;
+    bool send_st_telemetry;
+    float max_scan_yaw_rate_deg_s;
+} NavBridgeConfig;
+
 /**
  * @brief Robot configuration structure
  * Top-level configuration for a complete robot
@@ -260,6 +298,8 @@ typedef struct {
     uint8_t enable_imu_calibration;      // Enable IMU calibration at startup (1 = enabled, 0 = disabled)
     const OmniChassisConfig *omni;       // NULL for other chassis families.
     const ChassisFollowConfig *chassis_follow; /* NULL保留该车型原有模式换算。 */
+    const SwerveChassisConfig *swerve;
+    const NavBridgeConfig *nav_bridge;
 } RobotConfig_t;
 
 #endif // CONFIG_TYPES_H

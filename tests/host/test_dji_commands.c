@@ -3,6 +3,7 @@
 #include <string.h>
 #include <stdio.h>
 #include "can_manager.h"
+#include "can_probe.h"
 #include "bsp_can.h"
 #include "bsp_time.h"
 #include "motor_adapter.h"
@@ -98,6 +99,52 @@ static void receive_command(const MsgEvent *ev, void *user)
     assert(*(const uint32_t *)ev->data == 0U); /* 停机命令不能被反馈覆盖。 */
     ++received_commands;
 }
+static void test_can_probe(const RobotConfig_t *robot)
+{
+    MsgEvent queue[32];
+    MsgCenter_Init(queue, 32);
+    assert(g_can_probe.magic == 0x43414E50U && g_can_probe.version == 1U &&
+           g_can_probe.size_bytes == 528U);
+    receive_tick = 999;
+    received_frame = (BspCanFrame){.is_standard_frame=true, .is_data_frame=true,
+        .length=8, .data={3, 0xe7, 0xff, 0x85, 0xfe, 0xbf, 40, 0}};
+    for (unsigned ch = 0; ch < 2; ++ch) {
+        CAN_Manager_t *manager = ch ? &can2_manager : &can1_manager;
+        if (ch) {
+            assert(CAN_Manager_Init(manager, CAN_CHANNEL_2, &handles[1], robot, &registries[1]) == HAL_OK);
+            assert(g_can_probe.dji[0][10].rx_count == 1 && g_can_probe.total_rx_frames[0] == 11);
+        }
+        for (unsigned i = 0; i < 11; ++i) {
+            received_frame.standard_id = 0x201U + i;
+            frame_ready = true;
+            CAN_Manager_ProcessCallback(manager, manager->hcan);
+            const volatile CanProbeDjiSlot *slot = &g_can_probe.dji[ch][i];
+            assert(slot->valid && slot->rx_count == 1 && slot->last_tick_ms == 999);
+            assert(slot->angle_raw == 999 && slot->speed_rpm == -123 &&
+                   slot->current_raw == -321 && slot->temp_c == 40);
+        }
+    }
+    assert(MsgCenter_GetDiagnostics()->published_by_topic[TOPIC_CAN_RX] ==
+           22U - robot->total_motor_count);
+    received_frame.standard_id = 0x321;
+    for (unsigned i = 0; i < 3; ++i) {
+        received_frame.length = i ? 2 : 8;
+        received_frame.data[0] = (uint8_t)i;
+        frame_ready = true;
+        CAN_Manager_t *manager = i == 1 ? &can2_manager : &can1_manager;
+        CAN_Manager_ProcessCallback(manager, manager->hcan);
+    }
+    const volatile CanProbeOtherSlot *other = g_can_probe.other;
+    assert(other[0].channel == 0 && other[0].std_id == 0x321 && other[0].rx_count == 2);
+    assert(other[0].dlc == 2 && other[0].data[0] == 2 && other[0].data[2] == 0);
+    assert(other[1].channel == 1 && other[1].std_id == 0x321 && other[1].rx_count == 1);
+    assert(g_can_probe.total_rx_frames[0] == 13 && g_can_probe.total_rx_frames[1] == 12);
+    assert(count == 0);
+    CanProbe_Reset();
+    assert(!g_can_probe.dji[0][0].valid && !other[0].rx_count && !g_can_probe.total_rx_frames[1]);
+    puts("CAN probe: PASS");
+}
+
 static void test_receive_overload(const RobotConfig_t *robot)
 {
     MsgEvent queue[16];
@@ -241,7 +288,7 @@ int main(void)
         contexts[cfg->motor_id] = (MotorContext_t){.initialized=true, .config=cfg, .type=cfg->type};
     }
     assert(CAN_Manager_Init(&can1_manager, CAN_CHANNEL_1, &handles[0], robot, &registries[0]) == HAL_OK);
-    assert(CAN_Manager_Init(&can2_manager, CAN_CHANNEL_2, &handles[1], robot, &registries[1]) == HAL_OK);
+    test_can_probe(robot);
     test_receive_overload(robot);
     test_latest_pending(robot);
     test_deadlines(robot);

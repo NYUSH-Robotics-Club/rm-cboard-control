@@ -7,6 +7,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "sentry_bridge_protocol.h"
 
 // Vision communication now uses USB CDC instead of UART
 // #define VISION_UART_HANDLE huart6  // Old UART method
@@ -133,11 +134,18 @@ void VisionComm_SetAltitude(float yaw, float pitch, float roll);
 Vision_Recv_s *VisionComm_GetData(void);
 
 /**
- * @brief Process one frame received by the current USB CDC callback
+ * @brief Consume a USB CDC chunk containing complete or partial Seasky and SX frames
  * @param buf Receive buffer
  * @param len Receive data length
  */
 void VisionComm_RxCallback(uint8_t *buf, uint32_t len);
+
+/* Sentry bridge command state. A false return means the command is absent or
+ * older than SENTRY_BRIDGE_CMD_TIMEOUT_MS and must not drive the chassis. */
+bool VisionComm_GetSentryCommand(SentryBridgeCommand *command);
+void VisionComm_SetSentryCommandTelemetry(float vx, float vy, float wz);
+void VisionComm_SetSentryMeasuredVelocity(float vx, float vy, float wz);
+void VisionComm_SendSentryTelemetry(void);
 
 /**
  * @brief Compatibility no-op; USB CDC reception starts in the USB stack

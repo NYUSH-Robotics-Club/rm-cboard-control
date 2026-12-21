@@ -10,6 +10,7 @@
 #include "motor_service.h"
 #include "robot_config.h"
 #include "bsp_time.h"
+#include "vision_comm.h"
 #include <math.h>
 #include <string.h>
 
@@ -21,7 +22,9 @@ static bool s_remote_updated;
 static bool s_remote_seen;
 static uint32_t s_last_remote_ms;
 static bool s_neutral_seen;
+static bool s_neutral_from_rc;
 static uint32_t s_neutral_since_ms;
+static bool s_autonomous_route_active;
 /* 派发上下文独占；计数是已交付消息，不是UART接收帧数。 */
 static uint32_t s_rc_sequence, s_rc_dispatch_ms, s_route_sequence;
 
@@ -112,6 +115,7 @@ void CmdController_Init(void) {
     s_remote_updated = false;
     s_remote_seen = false;
     s_last_remote_ms = 0U;
+    s_autonomous_route_active = false;
     s_rc_sequence = s_rc_dispatch_ms = s_route_sequence = 0U;
     CommandRouter_Init(&s_router);
 
@@ -119,6 +123,60 @@ void CmdController_Init(void) {
     (void)MsgCenter_Subscribe(TOPIC_IMU_UPDATE, on_imu_update, NULL);
     (void)MsgCenter_Subscribe(TOPIC_VISION_TARGET, on_vision_update, NULL);
     s_initialized = true;
+}
+
+enum {
+    SX_SCAN_VALID = 0x01U,
+    SX_STOP_SCAN = 0x02U,
+    SX_SCAN_ENABLED = 0x04U,
+    SX_RELOCALIZE = 0x20U,
+    SX_AUTONOMY = 0x40U,
+    SX_NAV_YAW = 0x80U
+};
+
+/* Only a fresh SX with armed outputs reaches this point. Without a live RC
+ * the router has already replaced stale switches and sticks with neutral. */
+static void apply_navigation(const NavBridgeConfig *nav, const SentryBridgeCommand *cmd,
+                             const CommandRouterInput *input, uint32_t now_ms) {
+    const RemoteChannels *rc = &input->remote.rc;
+    uint8_t flags = cmd->control_flags;
+    bool manual_chassis = rc->ch[2] < -3 || rc->ch[2] > 3 ||
+                          rc->ch[3] < -3 || rc->ch[3] > 3 ||
+                          rc->ch[4] < -15 || rc->ch[4] > 15;
+    bool localization_only = (flags & SX_RELOCALIZE) && !(flags & SX_NAV_YAW);
+    if (!manual_chassis && (s_input.remote_online || !localization_only)) {
+        /* Invalid navigation must also cancel an RC spin request. */
+        ChassisCmd chassis = {0};
+        if (fabsf(cmd->wz) <= 1.0f && fabsf(cmd->vx) <= 1.0f && fabsf(cmd->vy) <= 1.0f &&
+            cmd->vx * cmd->vx + cmd->vy * cmd->vy <= 1.0001f &&
+            CommandRouter_GimbalToChassis(input, now_ms, cmd->vx, cmd->vy,
+                                           &chassis.vx, &chassis.vy)) {
+            chassis.wz = cmd->wz;
+            chassis.enabled = true;
+        }
+        s_output.chassis = chassis;
+    }
+
+    /* Manual gimbal input, a vision target and spin/exit hold own yaw first. */
+    bool scan_allowed = (flags & (SX_RELOCALIZE | SX_NAV_YAW))
+        ? nav->allow_reloc_scan : nav->allow_bt_scan;
+    float rate = cmd->scan_yaw_rate_deg_s;
+    if (!scan_allowed || (flags & (SX_SCAN_VALID | SX_STOP_SCAN | SX_SCAN_ENABLED)) !=
+                         (SX_SCAN_VALID | SX_SCAN_ENABLED) ||
+        s_output.spin_mode || s_output.gimbal.vision_valid || s_output.gimbal.yaw_rate_memo > 0.5f ||
+        rc->ch[0] < -3 || rc->ch[0] > 3 || rc->ch[1] < -3 || rc->ch[1] > 3 ||
+        !isfinite(nav->max_scan_yaw_rate_deg_s) || nav->max_scan_yaw_rate_deg_s <= 0 ||
+        !isfinite(rate) || fabsf(rate) > nav->max_scan_yaw_rate_deg_s) return;
+
+    uint8_t ids[2];
+    if (MotorService_FindByRole(MOTOR_ROLE_GIMBAL_YAW, ids, 2U) != 1U) return;
+    const MotorConfig_t *yaw = MotorService_GetConfig(ids[0]);
+    const YawControlConfig *cfg = yaw ? yaw->yaw_control : NULL;
+    if (!cfg || cfg->manual_rate_deg_s <= 0 || cfg->manual_stick_gain <= 0) return;
+    float full_rate = cfg->manual_rate_deg_s * cfg->manual_stick_gain;
+    if (!isfinite(full_rate) || full_rate < nav->max_scan_yaw_rate_deg_s) return;
+    s_output.gimbal.yaw_rate = rate / full_rate;
+    s_output.gimbal.yaw_speed_cap_rpm = fabsf(rate) / 6.0f;
 }
 
 void CmdController_Task(uint32_t current_tick) {
@@ -138,37 +196,80 @@ void CmdController_Task(uint32_t current_tick) {
         (uint32_t)(current_tick - s_last_remote_ms) <= REMOTE_LOSS_TIMEOUT_MS;
 
     bool remote_online = s_input.remote_online;
-    if (!BspCan_OutputsArmed()) {
+    const RobotConfig_t *robot = RobotConfig_Get();
+    const NavBridgeConfig *nav = robot ? robot->nav_bridge : NULL;
+    SentryBridgeCommand sentry_command = {0};
+    bool sentry_online = nav && nav->enabled && VisionComm_GetSentryCommand(&sentry_command);
+    bool autonomous = sentry_online && nav->allow_autonomy_without_rc &&
+        (sentry_command.control_flags & SX_AUTONOMY) != 0U;
+    /* Latch the pre-cycle arm state: recovery must still publish one disabled
+     * cycle even if TryArm succeeds below. */
+    bool outputs_armed_for_cycle = BspCan_OutputsArmed();
+    if (!outputs_armed_for_cycle) {
         bool neutral = remote_online && BspCan_RecoveryReady(current_tick) &&
             switch_is_down(s_input.remote.rc.s[0]) && switch_is_down(s_input.remote.rc.s[1]);
-        for (unsigned i = 0U; i < 5U; ++i) {
-            if (s_input.remote.rc.ch[i] < -3 || s_input.remote.rc.ch[i] > 3) neutral = false;
+        if (remote_online) {
+            for (unsigned i = 0U; i < 5U; ++i) {
+                if (s_input.remote.rc.ch[i] < -3 || s_input.remote.rc.ch[i] > 3) neutral = false;
+            }
         }
+        /* Odin can arm after the same stable CAN interval without an RC.
+         * Require a fresh dedicated bridge keepalive and zero chassis speed. */
+        if (!remote_online && autonomous && BspCan_RecoveryReady(current_tick) &&
+            isfinite(sentry_command.vx) && isfinite(sentry_command.vy) &&
+            isfinite(sentry_command.wz) &&
+            fabsf(sentry_command.vx) < 0.001f &&
+            fabsf(sentry_command.vy) < 0.001f &&
+            fabsf(sentry_command.wz) < 0.001f) neutral = true;
         if (!neutral) s_neutral_seen = false;
-        else if (!s_neutral_seen) {
+        /* Changing authority restarts the full neutral interval. */
+        else if (!s_neutral_seen || s_neutral_from_rc != remote_online) {
+            s_neutral_from_rc = remote_online;
             s_neutral_seen = true;
             s_neutral_since_ms = current_tick;
         } else if ((uint32_t)(current_tick - s_neutral_since_ms) >= 500U) {
             (void)BspCan_TryArm(current_tick);
             s_neutral_seen = false;
         }
-        /* Publish one final disabled command set even on the arming cycle. */
-        s_input.remote_online = false;
     } else {
         s_neutral_seen = false;
     }
 
     update_yaw_heading();
+    CommandRouterInput route_input = s_input;
+    if (!remote_online && autonomous) {
+        if (!s_autonomous_route_active) CommandRouter_Init(&s_router);
+        s_autonomous_route_active = true;
+        /* Give the router neutral operator controls. Stale RC switches must
+         * not activate spin or the shooter when autonomous control takes over. */
+        memset(&route_input.remote, 0, sizeof(route_input.remote));
+        route_input.remote.rc.s[0] = RC_SW_DOWN;
+        route_input.remote.rc.s[1] = RC_SW_DOWN;
+    } else s_autonomous_route_active = false;
+    route_input.remote_online = outputs_armed_for_cycle &&
+                                (remote_online || autonomous);
     RobotStatus route_status = CommandRouter_Route(&s_router,
-                                                    &s_input,
+                                                    &route_input,
                                                     current_tick,
                                                     &s_output);
-    s_input.remote_online = remote_online;
     if (route_status != ROBOT_STATUS_OK &&
         route_status != ROBOT_STATUS_NOT_READY) {
         return;
     }
     s_input.vision_updated = false;
+    if (!remote_online) {
+        s_output.shooter = (ShootCmd){0};
+        s_router.shooter_down_seen = false;
+    }
+
+    if (sentry_online && route_input.remote_online) {
+        apply_navigation(nav, &sentry_command, &route_input, current_tick);
+    }
+
+    if (nav && nav->enabled) {
+        VisionComm_SetSentryCommandTelemetry(s_output.chassis.vx, s_output.chassis.vy,
+                                              s_output.chassis.wz);
+    }
 
     /* 把本次路由实际使用的输入随结果发送，避免与下一条RC消息错配。 */
     s_output.gimbal.trace = (GimbalCommandTrace){

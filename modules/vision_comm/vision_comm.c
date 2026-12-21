@@ -12,16 +12,26 @@
 #include "gyro_data.h"
 #include "bsp_time.h"
 #include "bsp_usb.h"
+#include "bsp_critical.h"
+#include "robot_config.h"
 #include "logger.h"
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
 
+static SentryBridgeCommand sentry_command;
+static SentryBridgeTelemetry sentry_telemetry;
+
+static const NavBridgeConfig *s_nav;
+static volatile bool s_sentry_rx_seen;
+static bool s_st_next;
+
 static Vision_Recv_s recv_data;
 static Vision_Send_s send_data;
 
 // USB CDC receive processing buffer
-static uint8_t cdc_recv_processing[VISION_RECV_SIZE];
+static uint8_t s_stream[SENTRY_BRIDGE_SX_SIZE];
+static unsigned s_used;
 
 // Vision send frequency control (100Hz = 10ms interval)
 #define VISION_SEND_INTERVAL_MS 10
@@ -49,40 +59,44 @@ static bool ema_initialized = false;
  */
 void VisionComm_RxCallback(uint8_t *buf, uint32_t len)
 {
-    uint16_t flag_register;
-
-    // Copy data to processing buffer
-    if (len >= 18 && len <= VISION_RECV_SIZE) {
-        memcpy(cdc_recv_processing, buf, len);
-
-        // Parse protocol
-        uint16_t cmd_id = get_protocol_info(cdc_recv_processing,
-                                            &flag_register,
-                                            (uint8_t *)&recv_data.pitch);
-
-        if (cmd_id == 0x0001) {
-            // Parse flags
-            recv_data.fire_mode = (Fire_Mode_e)(flag_register & 0x03);
-            recv_data.target_state = (Target_State_e)((flag_register >> 2) & 0x03);
-            recv_data.target_type = (Target_Type_e)((flag_register >> 4) & 0x0F);
-
-            // Mark data as updated
-            recv_data.updated = 1;
-
-            // Publish vision data to message center
-            (void)MsgCenter_Publish(TOPIC_VISION_DATA, &recv_data, sizeof(Vision_Recv_s));
+    if (!buf) return;
+    /* CDC may split or concatenate frames. Validate the fixed Seasky payload
+     * length before calling its decoder, which trusts the length field. */
+    while (len--) {
+        s_stream[s_used++] = *buf++;
+        while (s_used) {
+            bool accepted = false;
+            if (s_stream[0] == PROTOCOL_CMD_ID &&
+                (s_used < 2 || s_stream[1] == 10U) && (s_used < 3 || s_stream[2] == 0)) {
+                if (s_used < VISION_RECV_SIZE) break;
+                uint16_t flags;
+                if (get_protocol_info(s_stream, &flags, (uint8_t *)&recv_data.pitch) == 1U) {
+                    recv_data.fire_mode = (Fire_Mode_e)(flags & 3U);
+                    recv_data.target_state = (Target_State_e)((flags >> 2) & 3U);
+                    recv_data.target_type = (Target_Type_e)((flags >> 4) & 15U);
+                    recv_data.updated = 1U;
+                    (void)MsgCenter_Publish(TOPIC_VISION_DATA, &recv_data, sizeof(recv_data));
+                    accepted = true;
+                }
+            } else if (s_nav && s_stream[0] == 'S' && (s_used < 2 || s_stream[1] == 'X')) {
+                if (s_used < SENTRY_BRIDGE_SX_SIZE) break;
+                SentryBridgeCommand parsed;
+                if (SentryBridge_ParseSx(s_stream, s_used, &parsed, BspTime_NowMs())) {
+                    BspCriticalState key = BspCritical_Enter();
+                    sentry_command = parsed;
+                    s_sentry_rx_seen = true;
+                    BspCritical_Exit(key);
+                    accepted = true;
+                }
+            }
+            unsigned consumed = accepted ? (s_stream[0] == 'S' ?
+                SENTRY_BRIDGE_SX_SIZE : VISION_RECV_SIZE) : 1U;
+            s_used -= consumed;
+            memmove(s_stream, s_stream + consumed, s_used);
         }
     }
-
-    // Note: USB CDC reception is handled automatically by the USB stack
-    // No need to manually restart reception like with UART
 }
 
-/**
- * @brief Start USB CDC reception for vision communication
- * @note USB CDC reception is handled automatically by the USB stack.
- *       This function is kept for compatibility but does nothing.
- */
 void VisionComm_StartReceive(void)
 {
     // USB CDC reception is handled automatically by the USB stack
@@ -105,7 +119,11 @@ static void on_imu_update(const MsgEvent *ev, void *user_data)
             // Set attitude data from gimbal IMU
             VisionComm_SetAltitude(sensor_data->g_gz, sensor_data->g_gx, sensor_data->g_gy);
             VisionComm_SetFlag(COLOR_BLUE, VISION_MODE_AIM, SMALL_AMU_15);
-            VisionComm_Send();
+            /* One CDC transfer per slot. Keep full vision rate until valid SX. */
+            bool share = s_nav && s_nav->send_st_telemetry && s_sentry_rx_seen;
+            if (share && s_st_next) VisionComm_SendSentryTelemetry();
+            else VisionComm_Send();
+            s_st_next = share && !s_st_next;
 
             last_send_time = current_time;
         }
@@ -117,10 +135,19 @@ static void on_imu_update(const MsgEvent *ev, void *user_data)
  */
 Vision_Recv_s *VisionComm_Init(void)
 {
-    // Clear receive and send data
+    /* USB reception can start before the application manifest runs. */
+    BspCriticalState key = BspCritical_Enter();
     memset(&recv_data, 0, sizeof(Vision_Recv_s));
     memset(&send_data, 0, sizeof(Vision_Send_s));
-    memset(cdc_recv_processing, 0, sizeof(cdc_recv_processing));
+    const RobotConfig_t *robot = RobotConfig_Get();
+    s_nav = robot && robot->nav_bridge && robot->nav_bridge->enabled ? robot->nav_bridge : NULL;
+    sentry_command = (SentryBridgeCommand){0};
+    sentry_telemetry = (SentryBridgeTelemetry){0};
+    s_used = 0;
+    s_st_next = false;
+    s_sentry_rx_seen = false;
+    last_send_time = 0;
+    BspCritical_Exit(key);
 
     // Initialize diagnostics
     memset(&g_diag, 0, sizeof(VisionDiagnostics));
@@ -146,6 +173,45 @@ Vision_Recv_s *VisionComm_Init(void)
     // No need to manually start reception
 
     return &recv_data;
+}
+
+bool VisionComm_GetSentryCommand(SentryBridgeCommand *command)
+{
+    if (!command) return false;
+    BspCriticalState critical = BspCritical_Enter();
+    if (sentry_command.valid &&
+        BspTime_NowMs() - sentry_command.received_ms > SENTRY_BRIDGE_CMD_TIMEOUT_MS)
+        sentry_command.valid = false;
+    *command = sentry_command;
+    BspCritical_Exit(critical);
+    return command->valid;
+}
+
+/* Both telemetry producers and the IMU sender run in control dispatch. */
+void VisionComm_SetSentryCommandTelemetry(float cmd_vx, float cmd_vy, float cmd_wz)
+{
+    sentry_telemetry.cmd_vx = cmd_vx;
+    sentry_telemetry.cmd_vy = cmd_vy;
+    sentry_telemetry.cmd_wz = cmd_wz;
+}
+
+void VisionComm_SetSentryMeasuredVelocity(float real_vx, float real_vy, float real_wz)
+{
+    sentry_telemetry.real_vx = real_vx;
+    sentry_telemetry.real_vy = real_vy;
+    sentry_telemetry.real_wz = real_wz;
+}
+
+void VisionComm_SendSentryTelemetry(void)
+{
+    /* CDC retains the buffer until transfer completion. */
+    static uint8_t frames[2][SENTRY_BRIDGE_ST_SIZE];
+    static unsigned next;
+    if (s_nav && s_nav->send_st_telemetry && s_sentry_rx_seen &&
+        SentryBridge_BuildSt(&sentry_telemetry, frames[next], sizeof(frames[next])) &&
+        BspUsb_Write(frames[next], sizeof(frames[next]))) {
+        next ^= 1U;
+    }
 }
 
 /**
@@ -337,17 +403,16 @@ void VisionComm_RxCallback_Enhanced(uint8_t *buf, uint32_t len)
     g_diag.is_data_stale = false;
 
     // Validate packet length
-    if (len < 18 || len > VISION_RECV_SIZE) {
+    if (!buf || len != VISION_RECV_SIZE || buf[1] != 10U || buf[2] != 0U) {
         g_diag.length_errors++;
         g_data_quality.validation = VALIDATION_LENGTH_ERROR;
         LOG_ERROR(LOG_TAG_VIS, "Invalid packet length: %lu", len);
         return;
     }
 
-    memcpy(cdc_recv_processing, buf, len);
 
     // Parse protocol
-    uint16_t cmd_id = get_protocol_info(cdc_recv_processing,
+    uint16_t cmd_id = get_protocol_info(buf,
                                         &flag_register,
                                         (uint8_t *)&recv_data.pitch);
 

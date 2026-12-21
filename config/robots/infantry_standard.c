@@ -19,6 +19,15 @@
  */
 #include "infantry_standard.h"
 
+static const NavBridgeConfig s_nav_bridge = {
+    .enabled = true,
+    .allow_autonomy_without_rc = true,
+    .allow_reloc_scan = true,
+    .allow_bt_scan = false,
+    .send_st_telemetry = true,
+    .max_scan_yaw_rate_deg_s = 120.0f
+};
+
 static const ChassisFollowConfig s_chassis_follow = {
     .yaw_forward_ticks = 4890U, /* 用户确认的头朝前绝对编码。 */
     .yaw_ccw_sign = -1,         /* 编码增大对应的物理方向尚待实车确认。 */
@@ -302,6 +311,7 @@ const RobotConfig_t g_robot_config_infantry_standard = {
     .name = "Infantry Standard",
     .chassis_type = CHASSIS_TYPE_OMNI,
     .omni = &g_omni_infantry,
+    .nav_bridge = &s_nav_bridge,
     .chassis_follow = &s_chassis_follow,
     .chassis_motor_count = 4,
     .gimbal_motor_count = 2,

@@ -72,6 +72,7 @@ common_flags="-std=c11 -Wall -Wextra -Werror"
   -I"$repo_root/core/common" -I"$repo_root/modules/remote" \
   -I"$repo_root/bsp/can" -I"$repo_root/bsp/remote" -I"$repo_root/bsp/time" -I"$repo_root/modules/message_center" \
   -I"$repo_root/modules/logger" -I"$repo_root/bsp/critical" \
+  -I"$repo_root/modules/vision_comm" \
   "$repo_root/bsp/remote/bsp_rc.c" "$repo_root/bsp/remote/nyush_usart.c" \
   "$repo_root/modules/remote/nyush_remote.c" "$repo_root/modules/remote/nyush_daemon.c" \
   "$repo_root/modules/remote/nyush_crc16.c" \
@@ -79,7 +80,7 @@ common_flags="-std=c11 -Wall -Wextra -Werror"
   "$repo_root/modules/remote/remote_control.c" "$repo_root/modules/message_center/message_center.c" \
   "$repo_root/bsp/critical/bsp_critical.c" "$repo_root/tests/host/test_remote_chain.c" \
   "$repo_root/config/robots/infantry_standard.c" \
-  -lm -o "$test_build/test_remote_chain"
+  "$repo_root/config/robots/sentry_swerve.c" -lm -o "$test_build/test_remote_chain"
 "$test_build/test_remote_chain"
 
 "$cc" $common_flags \
@@ -99,6 +100,7 @@ common_flags="-std=c11 -Wall -Wextra -Werror"
   "$repo_root/adapters/chassis/mecanum_chassis_strategy.c" \
   "$repo_root/adapters/chassis/swerve_chassis_strategy.c" \
   "$repo_root/adapters/chassis/omni_chassis_strategy.c" \
+  "$repo_root/config/robots/sentry_swerve.c" \
   "$repo_root/tests/host/test_chassis_strategies.c" \
   -lm \
   -o "$test_build/test_chassis_strategies"
@@ -123,6 +125,20 @@ common_flags="-std=c11 -Wall -Wextra -Werror"
   "$repo_root/modules/message_center/message_center.c" "$repo_root/bsp/critical/bsp_critical.c" \
   "$repo_root/tests/host/test_omni_controller.c" -lm -o "$test_build/test_omni_controller"
 "$test_build/test_omni_controller"
+
+"$cc" $common_flags -DROBOT_TYPE_sentry_swerve \
+  -I"$repo_root/application/chassis" -I"$repo_root/config" -I"$repo_root/config/robots" \
+  -I"$repo_root/core/chassis" -I"$repo_root/core/common" -I"$repo_root/core/contracts" \
+  -I"$repo_root/core/motor" -I"$repo_root/services/motor" -I"$repo_root/modules/motor" \
+  -I"$repo_root/bsp/can" -I"$repo_root/bsp/time" -I"$repo_root/bsp/critical" \
+  -I"$repo_root/modules/message_center" -I"$repo_root/modules/algorithm" \
+  -I"$repo_root/modules/vision_comm" \
+  "$repo_root/application/chassis/sentry_controller.c" \
+  "$repo_root/adapters/chassis/swerve_chassis_strategy.c" \
+  "$repo_root/config/robots/sentry_swerve.c" "$repo_root/modules/algorithm/pid.c" \
+  "$repo_root/modules/message_center/message_center.c" "$repo_root/bsp/critical/bsp_critical.c" \
+  "$repo_root/tests/host/test_sentry_controller.c" -lm -o "$test_build/test_sentry_controller"
+"$test_build/test_sentry_controller"
 
 "$cc" $common_flags \
   -DROBOT_TYPE_infantry_standard \
@@ -240,4 +256,9 @@ python3 "$repo_root/tests/host/test_vision_cboard_link.py"
   "$repo_root/application/gimbal/pitch_control_math.c" "$repo_root/tests/host/test_pitch_control_math.c" \
   -lm -o "$test_build/test_pitch_control_math"
 "$test_build/test_pitch_control_math"
+
+"$cc" $common_flags -I"$repo_root/modules/vision_comm" \
+  "$repo_root/modules/vision_comm/sentry_bridge_protocol.c" \
+  "$repo_root/tests/host/test_sentry_bridge_protocol.c" -lm -o "$test_build/test_sentry_bridge_protocol"
+"$test_build/test_sentry_bridge_protocol"
 echo "host tests: PASS"

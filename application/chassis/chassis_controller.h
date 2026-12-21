@@ -48,6 +48,8 @@ typedef struct {
     // -----------------------------
     float steer_target_angles[CHASSIS_STEER_COUNT];          // encoder ticks
     PID_Controller steer_pids[CHASSIS_STEER_COUNT];          // angle PID
+    PID_Controller steer_speed_pids[CHASSIS_STEER_COUNT]; /* RPM -> voltage */
+    bool steer_feedback_seen[CHASSIS_STEER_COUNT];
     Motor_Feedback steer_feedbacks[CHASSIS_STEER_COUNT];     // steer feedback
     int16_t steer_output_currents[CHASSIS_STEER_COUNT];      // steer currents
 } ChassisController;

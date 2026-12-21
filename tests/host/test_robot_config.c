@@ -9,6 +9,11 @@ int main(void)
 {
     const RobotConfig_t *robot = RobotConfig_Get();
     assert(robot && robot->motor_configs && robot->total_motor_count <= 16U);
+    assert(robot->total_motor_count == 9 && robot->shooter_motor_count == 3);
+    assert(robot->chassis_motor_count == 4 && robot->gimbal_motor_count == 2);
+    assert(robot->nav_bridge && robot->nav_bridge->enabled && robot->enable_imu_calibration);
+    assert(robot->nav_bridge->allow_autonomy_without_rc && robot->nav_bridge->allow_reloc_scan);
+    assert(robot->nav_bridge->send_st_telemetry && robot->nav_bridge->max_scan_yaw_rate_deg_s == 120);
     bool logical_id_used[16] = {false};
     for (uint8_t index = 0U; index < robot->total_motor_count; ++index) {
         const MotorConfig_t *motor = &robot->motor_configs[index];
@@ -39,7 +44,8 @@ int main(void)
     }
 #if defined(ROBOT_TYPE_infantry_standard)
     assert(robot->chassis_type == CHASSIS_TYPE_OMNI && robot->omni);
-    assert(robot->omni->configured);
+    assert(robot->omni->configured && !robot->swerve && !robot->nav_bridge->allow_bt_scan);
+    assert(robot->omni->wheels[0].radius_m == 0.07f);
     const uint8_t wheel_ids[4] = {2, 1, 4, 3};
     for (unsigned i = 0; i < 4; ++i) {
         assert(robot->omni->wheels[i].motor_id == wheel_ids[i]);
@@ -79,6 +85,30 @@ int main(void)
     assert(pitch->limits.gm6020.initial_angle == 1971.0f);
     assert(pitch->limits.gm6020.gravity_zero_angle == 1971.0f);
     assert(!pitch->limits.gm6020.enable_yaw_pitch_compensation);
+#else
+    assert(robot->chassis_type == CHASSIS_TYPE_SWERVE && robot->swerve && !robot->omni);
+    assert(robot->nav_bridge->allow_bt_scan && robot->chassis_follow->yaw_forward_ticks == 5736);
+    assert(robot->chassis_follow->yaw_ccw_sign == 1);
+    const uint8_t hw[] = {0,1,2,3,4,5,6,7,5,3};
+    for (unsigned i = 0; i < 9; ++i) {
+        const MotorConfig_t *m = &robot->motor_configs[i];
+        unsigned id = m->motor_id;
+        assert(id >= 1 && id <= 9 && m->offline_alarm_id == hw[id]);
+        assert(m->can_channel == (id >= 3 && id <= 7 ? CAN_CHANNEL_1 : CAN_CHANNEL_2));
+        assert(m->tx_slot == (hw[id]-1)%4);
+        assert(m->can_tx_id == (id >= 5 && id <= 8 ? 0x2FF : 0x200));
+        if (id == 5 || id == 6 || id == 7) assert(m->direction == 1);
+        if (id == 1 || id == 2 || id == 9) {
+            assert(m->direction == 1 && m->limits.m3508.speed_limit == 10000.0f);
+            assert(m->pid_inner.output_max == 0 && m->pid_inner.kp == 0 &&
+                   m->pid_inner.ki == 0 && m->pid_inner.kd == 0 && m->pid_inner.integral_max == 0);
+        }
+        if (id == 7) assert(m->yaw_control && !m->yaw_control->speed_loop_only);
+        if (id == 8) assert(m->pitch_control && m->limits.gm6020.initial_angle == 3412 &&
+                            m->limits.gm6020.angle_min == 2775 && m->limits.gm6020.angle_max == 3981);
+        if (id == 3 || id == 4) assert(m->pid_inner.output_max == 0 && m->pid_outer.kp == 10);
+        if (id == 5 || id == 6) assert(m->pid_outer.output_max == 108.3f && m->pid_inner.kp == 180);
+    }
 #endif
     return 0;
 }

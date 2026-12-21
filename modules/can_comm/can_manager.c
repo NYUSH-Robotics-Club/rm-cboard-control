@@ -3,6 +3,7 @@
  * 本文件只解析已知 DJI 帧，未知厂商协议不在这里猜测。
  */
 #include "can_manager.h"
+#include "can_probe.h"
 #include "motor_registry.h"
 #include "robot_config.h"
 #include "message_center.h"
@@ -11,6 +12,50 @@
 #include "bsp_can.h"
 #include "bsp_time.h"
 #include "dji_motor_protocol.h"
+
+volatile CanProbeSnapshot g_can_probe;
+
+void CanProbe_Reset(void)
+{
+    g_can_probe = (CanProbeSnapshot){
+        .magic = CAN_PROBE_MAGIC,
+        .version = CAN_PROBE_VERSION,
+        .size_bytes = sizeof(CanProbeSnapshot)
+    };
+}
+
+/* 两路 RX 中断同优先级，按帧更新。SWD 读数仅供观察，不参与电机识别或控制。 */
+static void probe_rx(CAN_Channel_t ch, const BspCanFrame *rx, uint32_t tick)
+{
+    ++g_can_probe.total_rx_frames[ch];
+    uint16_t id = rx->is_standard_frame ? (uint16_t)rx->standard_id : UINT16_MAX;
+    const uint8_t *data = rx->data;
+    if (rx->is_data_frame && rx->length == 8U && id >= 0x201U && id <= 0x20BU) {
+        volatile CanProbeDjiSlot *slot = &g_can_probe.dji[ch][id - 0x201U];
+        slot->last_tick_ms = tick;
+        slot->angle_raw = (uint16_t)((data[0] << 8) | data[1]);
+        slot->speed_rpm = (int16_t)((data[2] << 8) | data[3]);
+        slot->current_raw = (int16_t)((data[4] << 8) | data[5]);
+        slot->temp_c = data[6];
+        ++slot->rx_count;
+        slot->valid = 1U;
+        return;
+    }
+
+    /* 其余 ID 按首次出现顺序保留，满后新 ID 只计入总数。 */
+    for (unsigned i = 0; i < CAN_PROBE_OTHER_COUNT; ++i) {
+        volatile CanProbeOtherSlot *slot = &g_can_probe.other[i];
+        if (slot->rx_count && (slot->channel != ch || slot->std_id != id)) continue;
+        slot->channel = (uint8_t)ch;
+        slot->std_id = id;
+        slot->last_tick_ms = tick;
+        slot->dlc = rx->length;
+        for (unsigned j = 0; j < sizeof(slot->data); ++j)
+            slot->data[j] = j < rx->length ? data[j] : 0U;
+        ++slot->rx_count;
+        break;
+    }
+}
 
 static bool to_bsp_channel(CAN_Channel_t channel, BspCanChannel *bsp_channel)
 {
@@ -48,6 +93,8 @@ HAL_StatusTypeDef CAN_Manager_Init(CAN_Manager_t *manager,
         !BspCan_MatchesNativeHandle(bsp_channel, hcan)) {
         return HAL_ERROR;
     }
+
+    if (g_can_probe.magic != CAN_PROBE_MAGIC) CanProbe_Reset();
 
     // Initialize motor registry
     manager->registry = registry_storage;
@@ -98,6 +145,7 @@ void CAN_Manager_ProcessCallback(CAN_Manager_t *manager, CAN_HandleTypeDef *hcan
     BspCanFrame rx;
     if (!to_bsp_channel(manager->channel, &channel) || !BspCan_Read(channel, &rx)) return;
     uint32_t current_tick = BspTime_NowMs();
+    probe_rx(manager->channel, &rx, current_tick);
     manager->rx_frames++;
     manager->last_rx_id = rx.standard_id;
     manager->last_rx_time = current_tick;

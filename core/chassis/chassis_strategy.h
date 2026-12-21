@@ -25,6 +25,10 @@ typedef struct {
     float wz;
     float max_drive_speed; /* Absolute rotor RPM ceiling, shared desaturation. */
     const OmniChassisConfig *omni; /* Required only by the omni strategy. */
+    const SwerveChassisConfig *swerve;
+    float steer_current_ticks[CHASSIS_MAX_STEER_MOTORS];
+    bool steer_feedback_valid[CHASSIS_MAX_STEER_MOTORS];
+    bool spin_mode;
 } ChassisKinematicsInput;
 
 typedef struct {
@@ -48,5 +52,9 @@ const ChassisStrategy *ChassisStrategy_GetActive(void);
 const ChassisStrategy *MecanumChassisStrategy_Get(void);
 const ChassisStrategy *SwerveChassisStrategy_Get(void);
 const ChassisStrategy *OmniChassisStrategy_Get(void);
+
+bool SwerveChassis_EstimateBodyVelocity(const SwerveChassisConfig *cfg,
+    const float drive_rpm[SWERVE_MODULE_COUNT], const float steer_ticks[SWERVE_MODULE_COUNT],
+    float *vx_norm, float *vy_norm, float *wz_norm);
 
 #endif
