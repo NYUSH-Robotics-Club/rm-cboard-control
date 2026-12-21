@@ -897,6 +897,7 @@ int main(void){
  now_ms=1993;motors[5].last_feedback_time=motors[8].last_feedback_time=now_ms;
  MsgCenter_Publish(TOPIC_GIMBAL_CMD,&speed_cmd,sizeof(speed_cmd));MsgCenter_Dispatch();
  assert(fabsf(yaw->angle_target-(float)yaw->angle_raw)<1e-5f);
+ assert(yaw->pid_inner.target == 0.0f);
  /* 视觉与spin按明确模式限速，返回普通模式锁当前连续位置。 */
  speed_cmd.vision_valid=true;speed_cmd.vision_yaw_err_rad=1;
  now_ms=1994;motors[5].last_feedback_time=motors[8].last_feedback_time=now_ms;

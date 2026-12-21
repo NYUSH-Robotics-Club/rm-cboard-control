@@ -2,6 +2,7 @@
 #include "robot_rtos.h"
 #include "task.h"
 #include "can_manager.h"
+#include "can_probe.h"
 #include "gyro_data.h"
 #include "motor_service.h"
 #include "motor_offline_alarm.h"
@@ -18,7 +19,7 @@ static const RobotConfig_t robot = {.motor_configs = &motor, .total_motor_count 
 static MotorSnapshot snapshot;
 static uint32_t clock_ms;
 static uint32_t dispatch_duration_ms = 1U;
-static bool stale, create_failure, green_output, dispatched, dashboard_called;
+static bool stale, create_failure, green_output, dispatched, dashboard_called, probe_called;
 static void (*task_entry)(void *);
 static void *task_argument;
 static jmp_buf cycle_complete;
@@ -48,6 +49,11 @@ void MsgCenter_Dispatch(void)
         .feedback_timestamp_ms = clock_ms - (stale ? 101U : 0U)
     };
 }
+void CanProbe_Publish(uint32_t now_ms)
+{
+    assert(dispatched && now_ms == clock_ms - dispatch_duration_ms);
+    probe_called = true;
+}
 void Dashboard_Task(uint32_t now_ms) {
     assert(dispatched && now_ms == clock_ms);
     dashboard_called = true;
@@ -66,13 +72,13 @@ TickType_t xTaskGetTickCount(void) { return 0; }
 void vTaskStartScheduler(void) { task_entry(task_argument); }
 void vTaskDelay(TickType_t delay)
 {
-    assert(dashboard_called);
+    assert(dashboard_called && probe_called);
     assert(delay == 2U); /* Match HAL_Delay(1), including its extra tick. */
     longjmp(cycle_complete, 1);
 }
 static void run_cycle(uint32_t start_ms, bool feedback_stale)
 {
-    dispatched=dashboard_called=false;
+    dispatched = dashboard_called = probe_called = false;
     clock_ms = start_ms;
     stale = feedback_stale;
     MotorOfflineAlarm_Init(&robot);

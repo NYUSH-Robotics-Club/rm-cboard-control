@@ -69,6 +69,7 @@ static void test_swerve(void)
     assert(SwerveChassis_EstimateBodyVelocity(&cfg, out.drive_speed, out.steer_angle, &x, &y, &z));
     near(x, 0); near(y, 0); near(z, 1);
 
+    in.spin_mode = false; /* External yaw also mixes when explicitly enabled. */
     /* Lateral translation adds to A's tangent and opposes B's. */
     in.vy = 1; in.max_drive_speed = 1000;
     assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
@@ -89,7 +90,7 @@ static void test_swerve(void)
     in.vx = NAN;
     assert(strategy->compute(&in, &out) != ROBOT_STATUS_OK); expect_zero(&out);
     in.vx = 1;
-    for (unsigned i = 0; i < 6; ++i) {
+    for (unsigned i = 0; i < 9; ++i) {
         cfg = *g_robot_config_sentry_swerve.swerve;
         switch (i) {
             case 0: cfg.modules[1].steer_motor_id = cfg.modules[0].drive_motor_id; break;
@@ -98,6 +99,9 @@ static void test_swerve(void)
             case 3: cfg.steer_ccw_sign = 2; break;
             case 4: cfg.spin_drive_rpm = NAN; break;
             case 5: cfg.steer_alignment_timeout_ms = 0; break;
+            case 6: cfg.steer_drive_gate_deg = cfg.steer_deadband_deg; break;
+            case 7: cfg.steer_drive_gate_deg = NAN; break;
+            case 8: cfg.steer_drive_gate_deg = 181; break;
         }
         assert(strategy->compute(&in, &out) != ROBOT_STATUS_OK); expect_zero(&out);
     }

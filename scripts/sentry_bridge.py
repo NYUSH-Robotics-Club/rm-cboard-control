@@ -133,7 +133,7 @@ SENTRY_EXT_FLAG_SCAN_ENABLED = 0x04
 SENTRY_EXT_FLAG_ALLOW_VISION_CONTROL = 0x08
 SENTRY_EXT_FLAG_SEARCH_WHEN_TARGET_LOST = 0x10
 
-AUTO_PORT_VID_PID = (0x0483, 0x00CA)
+AUTO_PORT_VID_PIDS = {(0x0483, 0x5740), (0x0483, 0x00CA)}
 DEFAULT_VISION_LINK = "/tmp/nyush-rm-sentry-vision"
 DEFAULT_RADAR_LINK = "/tmp/nyush-rm-sentry-radar"
 DEFAULT_LOCK_DIR = "/tmp"
@@ -606,7 +606,9 @@ class RadarCommandParser:
                     del self.buffer[0]
                 continue
 
-            if len(self.buffer) >= 2 and self.buffer[0:2] == RADAR_CMD_HEADER:
+            if len(self.buffer) == 1 and self.buffer[0] == 0xA5:
+                break
+            if self.buffer[:2] == RADAR_CMD_HEADER:
                 if len(self.buffer) < RADAR_FRAME_SIZE:
                     break
 
@@ -845,7 +847,7 @@ def port_priority(port) -> int:
 
     vid = getattr(port, "vid", None)
     pid = getattr(port, "pid", None)
-    if (vid, pid) == AUTO_PORT_VID_PID:
+    if (vid, pid) in AUTO_PORT_VID_PIDS:
         score += 100
 
     if "vision comm" in text:
@@ -945,7 +947,7 @@ class RadarBridge:
         self.robot_control_search_pitch_deg = float("nan")
         self.last_robot_control_rx = 0.0
         self.last_sx_flags = 0
-        self.last_sx_scan_yaw_rate_deg_s = float("nan")
+        self.last_sx_scan_yaw_rate_deg_s = 0.0
         self.last_sx_search_pitch_deg = float("nan")
         self.last_st_rx = 0.0
         self.last_odom_fallback_pub = 0.0
@@ -1096,19 +1098,14 @@ class RadarBridge:
         self.last_odom_fallback_pub = now
 
     def send_stop_burst(self) -> None:
+        # Discard cached A3 control too, so poll_timeout cannot resurrect a scan.
+        self.radar_active = False
         self.latest_radar_cmd = (0.0, 0.0, 0.0)
-        control_flags, scan_yaw_rate_deg_s, search_pitch_deg = self.current_sx_control()
-        stop_frame = build_sx_frame(
-            0.0,
-            0.0,
-            0.0,
-            control_flags,
-            scan_yaw_rate_deg_s,
-            search_pitch_deg,
-        )
-        self.last_sx_flags = control_flags
-        self.last_sx_scan_yaw_rate_deg_s = scan_yaw_rate_deg_s
-        self.last_sx_search_pitch_deg = search_pitch_deg
+        self.robot_control_flags = self.last_sx_flags = 0
+        self.robot_control_spin_vel = 0.0
+        self.robot_control_scan_yaw_rate_deg_s = self.last_sx_scan_yaw_rate_deg_s = 0.0
+        self.robot_control_search_pitch_deg = self.last_sx_search_pitch_deg = float("nan")
+        stop_frame = build_sx_frame(0.0, 0.0, 0.0, 0x00, 0.0, float("nan"))
         for _ in range(self.stop_burst):
             self.send_serial(stop_frame)
             self.serial.flush()
@@ -1266,6 +1263,26 @@ def run_self_test() -> int:
     mcu_parser = McuStreamParser()
 
     cmd = build_radar_cmd_frame(1.25, -0.5, 0.2, 37.0)
+    assert radar_parser.feed(cmd[:1]) == []
+    assert radar_parser.feed(cmd[1:])[0][0] == "radar_cmd"
+
+    from io import BytesIO
+    bridge = RadarBridge.__new__(RadarBridge)
+    bridge.serial = BytesIO()
+    bridge.stop_burst = 2
+    bridge.last_robot_control_rx = time.monotonic()
+    bridge.robot_control_timeout_s = 0.5
+    bridge.robot_control_flags = 0xE5
+    bridge.robot_control_scan_yaw_rate_deg_s = 90.0
+    bridge.robot_control_search_pitch_deg = 10.0
+    bridge.send_stop_burst()
+    stops = bridge.serial.getvalue()
+    assert len(stops) == 2 * SX_SIZE
+    for offset in (0, SX_SIZE):
+        stop = parse_sx_frame(stops[offset:offset + SX_SIZE])
+        assert stop[:7] == (0, 0, 0, 0, 0, 0, 0) and math.isnan(stop[7])
+    assert bridge.current_sx_control()[:2] == (0, 0.0)
+
     parsed = radar_parser.feed(cmd[:7])
     assert parsed == []
     parsed = radar_parser.feed(cmd[7:])

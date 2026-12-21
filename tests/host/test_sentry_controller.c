@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "chassis_controller.h"
+#include "sentry_monitor.h"
 #include "control_messages.h"
 #include "message_center.h"
 #include "motor_service.h"
@@ -112,6 +113,19 @@ int main(void)
         }
         command(true, 1);
         assert(output[3] > 0 && output[4] > 0 && c->current_loop_enabled[0]);
+        assert(g_sentry_monitor.magic == 0x53454E4DU && !(g_sentry_monitor.seq & 1U));
+        assert(g_sentry_monitor.align_state == 2 && !g_sentry_monitor.drive_gated);
+        /* Only module B is off target. Both drives stop before the steering slew clamp. */
+        GM6020FeedbackEvent b = {.id = 6, .angle = 5100, .tick_ms = now};
+        MsgCenter_Publish(TOPIC_GM6020_FEEDBACK, &b, sizeof(b));
+        MsgCenter_Dispatch();
+        command(true, 1);
+        assert(!output[3] && !output[4] && output[6] && g_sentry_monitor.drive_gated);
+        assert(g_sentry_monitor.steer_error_deg[1] > 45 && !c->current_pids[0].output);
+        assert(!c->target_speeds[0] && !c->target_speeds[1]);
+        feedback(0, 1084);
+        command(true, 1);
+        assert(output[3] && output[4]);
         assert(c->current_pids[0].actual == 25 && fabsf(measured - .1f) < .001f);
         command(true, 0);
         assert(!output[3] && !output[4] && !c->current_pids[0].output);
@@ -126,12 +140,22 @@ int main(void)
     now += geometry.steer_alignment_timeout_ms;
     feedback(0, 8000);
     command(true, 1);
-    command(true, 1);
+    stopped();
+    assert(g_sentry_monitor.align_state == 3);
+    feedback(0, 1084);
+    for (unsigned i = 0; i < 12; ++i) command(true, 1);
+    stopped();
+    assert(g_sentry_monitor.align_state == 3);
+    command(false, 0);
+    assert(g_sentry_monitor.align_state == 0);
+    for (unsigned i = 0; i < 11; ++i) command(true, 1);
     assert(output[4] > 0);
     armed = false;
     command(true, 1);
     stopped();
     armed = true;
+    command(true, 1);
+    assert(!output[3] && !output[4] && g_sentry_monitor.align_state == 1);
     assert(motors[2].motor_id == geometry.modules[0].steer_motor_id);
     motors[2].direction = -1;
     init();

@@ -82,21 +82,24 @@ def read_snapshot(client, symbols, dump_path=None):
     return decode_snapshot(data, sequence, tick)
 
 
-def local_image(elf, gcc, directory, symbol='g_gimbal_monitor', sizes=SNAPSHOT_SIZES.values()):
+def local_image(elf, gcc, directory, symbol='g_gimbal_monitor', sizes=SNAPSHOT_SIZES.values(), optional=None):
     """Extract symbol addresses and image from this ELF, never from old offsets."""
     suffix = '.exe' if os.name == 'nt' else ''
     bindir = Path(gcc).parent
     nm = bindir / ('arm-none-eabi-nm'+suffix)
     objcopy = bindir / ('arm-none-eabi-objcopy'+suffix)
     output = subprocess.check_output([str(nm), '-S', '--defined-only', str(elf)], text=True)
+    optional = optional or {}
     symbols = {}
     for line in output.splitlines():
         parts = line.split()
-        if len(parts) == 4 and parts[3] in (symbol, 'uwTick'):
+        if len(parts) == 4 and (parts[3] in (symbol, 'uwTick') or parts[3] in optional):
             symbols[parts[3]] = (int(parts[0], 16), int(parts[1], 16))
     if symbols.get(symbol, (0, 0))[1] not in sizes or symbols.get('uwTick', (0, 0))[1] != 4:
         raise fw.Failure(f'ELF lacks a supported {symbol} or uwTick symbol.')
-    for address, size in symbols.values():
+    for name, (address, size) in symbols.items():
+        if name in optional and size != optional[name]:
+            raise fw.Failure(f'Unexpected size for {name}: {size}')
         if not 0x20000000 <= address < address+size <= 0x20020000 or address % 4:
             raise fw.Failure('Monitor symbols are outside aligned STM32F407 SRAM')
     binary = directory / 'expected.bin'

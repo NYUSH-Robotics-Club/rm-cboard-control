@@ -23,7 +23,7 @@ USB CDC 接收
 - 发布旧协议消息；
 - 再由适配器转换成传输无关的视觉目标消息。
 
-当前 IMU 回传由 IMU 主题触发，`vision_comm.c` 中固定使用 10 ms 间隔，默认约 100 Hz。收到首个有效 [SX](sentry-bridge.md) 后与 ST 交替发送，各约 50 Hz。
+当前 IMU 回传由 IMU 主题触发，`vision_comm.c` 中固定使用 10 ms 间隔，默认约 100 Hz。仅哨兵在收到首个有效 [SX](sentry-bridge.md) 后与 ST 交替发送，各约 50 Hz。
 回传的三个 float 实际是原始陀螺仪 Z/X/Y 角速度（rad/s），不是姿态角。
 回传字节现在通过 `bsp/usb` 发送；冻结的 USB 接收回调仍保持不变。
 

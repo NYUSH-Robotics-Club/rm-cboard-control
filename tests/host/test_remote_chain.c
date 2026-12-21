@@ -259,6 +259,38 @@ int main(void)
     bridge_command = (SentryBridgeCommand){.vx=0.25f, .vy=-0.2f, .wz=0.3f};
     remote.rc.s[0] = RC_SW_DOWN;
     remote.rc.ch[0] = remote.rc.ch[2] = remote.rc.ch[3] = remote.rc.ch[4] = 0;
+    /* Real infantry cannot be armed or overridden by SX, even with fresh yaw. */
+    assert(!robot.nav_bridge);
+    remote.rc.s[1] = RC_SW_DOWN;
+    yaw_snapshot.position = forward;
+    yaw_snapshot.feedback_timestamp_ms = now_ms;
+    MsgCenter_Publish(TOPIC_RC_UPDATE, &remote, sizeof(remote));
+    MsgCenter_Dispatch(); CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(!chassis.enabled);
+    bridge_command = (SentryBridgeCommand){.control_flags = 0x40U};
+    now_ms += 201;
+    CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(!chassis.enabled && !gimbal.enabled);
+    can_armed = false;
+    for (unsigned i = 0; i < 3; ++i) {
+        now_ms += 300; CmdController_Task(now_ms); MsgCenter_Dispatch();
+        assert(!can_armed);
+    }
+    can_armed = true;
+    /* Enable navigation on the calibrated fixture to isolate the scan policies. */
+    NavBridgeConfig nav = *g_robot_config_sentry_swerve.nav_bridge;
+    nav.allow_bt_scan = false;
+    robot.nav_bridge = &nav;
+    /* Both a stop burst and an idle keepalive leave neutral RC disabled. */
+    for (unsigned i = 0; i < 2; ++i) {
+        bridge_command = (SentryBridgeCommand){.control_flags = i ? 0x40U : 0U};
+        now_ms += 4;
+        yaw_snapshot.feedback_timestamp_ms = now_ms;
+        MsgCenter_Publish(TOPIC_RC_UPDATE, &remote, sizeof(remote));
+        MsgCenter_Dispatch(); CmdController_Task(now_ms); MsgCenter_Dispatch();
+        assert(!chassis.enabled);
+    }
+    bridge_command = (SentryBridgeCommand){.vx=.25f, .vy=-.2f, .wz=.3f};
     const int8_t switches[] = {RC_SW_DOWN, RC_SW_MID, RC_SW_UP};
     const float nav_positions[] = {forward, fmodf(forward+2048,8192),
                                    fmodf(forward+6144,8192), fmodf(forward+4096,8192)};
@@ -340,9 +372,7 @@ int main(void)
     now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
     assert(fabsf(gimbal.yaw_rate) < 1e-5f); /* ordinary vision flags cannot scan */
     assert(gimbal.yaw_speed_cap_rpm == 0.0f);
-    NavBridgeConfig nav = *robot.nav_bridge;
     nav.allow_bt_scan = true;
-    robot.nav_bridge = &nav;
     now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
     assert(gimbal.yaw_speed_cap_rpm == 20.0f);
     nav.allow_reloc_scan = false;
@@ -388,6 +418,7 @@ int main(void)
     MsgCenter_Publish(TOPIC_RC_UPDATE, &remote, sizeof(remote));
     MsgCenter_Dispatch(); CmdController_Task(now_ms); MsgCenter_Dispatch();
     assert(fabsf(gimbal.yaw_rate) < 1e-5f); /* spin hold owns yaw */
+    assert(chassis.enabled && chassis.spin_mode && chassis.wz != 0);
     /* A dedicated Odin keepalive permits navigation with no RC. A scan
      * keepalive permits gimbal yaw but must not turn on chassis translation. */
     now_ms += 201;
@@ -434,7 +465,10 @@ int main(void)
     }
     assert(can_armed && !gimbal.enabled && !chassis.enabled);
     now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
-    assert(gimbal.enabled && !chassis.enabled);
+    yaw_snapshot.feedback_timestamp_ms = now_ms;
+    bridge_command.vx = 0.00009f;
+    CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(gimbal.enabled && !chassis.enabled && !chassis.spin_mode);
 
     /* Exercise the same controller with the actual sentry yaw ID, sign and scan policy. */
     robot = g_robot_config_sentry_swerve;

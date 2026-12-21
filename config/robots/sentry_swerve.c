@@ -56,6 +56,7 @@ static const SwerveChassisConfig g_swerve_sentry = {
     .drive_output_deadband_rpm = 3.5f,
     .steer_max_delta_deg = 38.0f,
     .steer_deadband_deg = 0.5f,
+    .steer_drive_gate_deg = 45.0f,
     .steer_speed_limit_rpm = 108.3f,
     .steer_alignment_threshold_ticks = 100.0f,
     .steer_alignment_timeout_ms = 5000U,

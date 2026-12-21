@@ -265,6 +265,7 @@ typedef struct {
     float drive_output_deadband_rpm;
     float steer_max_delta_deg;
     float steer_deadband_deg;
+    float steer_drive_gate_deg;
     float steer_speed_limit_rpm;
     float steer_alignment_threshold_ticks;
     uint32_t steer_alignment_timeout_ms;

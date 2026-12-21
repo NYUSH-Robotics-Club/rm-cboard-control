@@ -91,7 +91,7 @@ flowchart LR
 反向反馈是 `bsp/can -> CAN_Manager -> TOPIC_CAN_RX -> 厂商 adapter -> snapshot`；
 DJI 还会发布旧的标准电机反馈主题供兼容驱动使用。
 
-命令入口记录最后一次 RC 更新；200 ms 没有新帧时禁用遥控。仅新鲜的 [SX 自主保活](../guides/sentry-bridge.md) 可在此时接管，发射仍禁用。
+命令入口记录最后一次 RC 更新；200 ms 没有新帧时禁用遥控。仅哨兵允许新鲜的 [SX 自主保活](../guides/sentry-bridge.md) 在此时接管，发射仍禁用。
 小陀螺 yaw 目标按真实毫秒差积分，不依赖控制任务恰好运行在某个固定频率。
 
 ## 5. 新增 application 功能

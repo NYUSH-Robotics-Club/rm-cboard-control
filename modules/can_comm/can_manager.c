@@ -9,29 +9,57 @@
 #include "message_center.h"
 #include "can_comm.h"
 #include <string.h>
+#include <stdatomic.h>
 #include "bsp_can.h"
+#include "bsp_critical.h"
 #include "bsp_time.h"
 #include "dji_motor_protocol.h"
 
 volatile CanProbeSnapshot g_can_probe;
+static CanProbeSnapshot s_can_probe_live;
+static bool s_probe_published;
+static uint32_t s_probe_last_ms;
 
 void CanProbe_Reset(void)
 {
-    g_can_probe = (CanProbeSnapshot){
+    s_can_probe_live = (CanProbeSnapshot){
         .magic = CAN_PROBE_MAGIC,
         .version = CAN_PROBE_VERSION,
         .size_bytes = sizeof(CanProbeSnapshot)
     };
+    g_can_probe = s_can_probe_live;
+    s_probe_published = false;
+    s_probe_last_ms = 0;
+}
+
+void CanProbe_Publish(uint32_t now_ms)
+{
+    static CanProbeSnapshot staging;
+    if (s_probe_published && now_ms - s_probe_last_ms < 20U) return;
+    s_probe_published = true;
+    s_probe_last_ms = now_ms;
+
+    /* 仅复制 ISR 数据时屏蔽中断。SWD 读者在两次发布之间有完整的读取窗口。 */
+    BspCriticalState state = BspCritical_Enter();
+    staging = s_can_probe_live;
+    BspCritical_Exit(state);
+
+    ++g_can_probe.seq;
+    atomic_thread_fence(memory_order_seq_cst);
+    for (size_t i = 0; i < sizeof(staging.payload) / sizeof(staging.payload[0]); ++i)
+        g_can_probe.payload[i] = staging.payload[i];
+    atomic_thread_fence(memory_order_seq_cst);
+    ++g_can_probe.seq;
 }
 
 /* 两路 RX 中断同优先级，按帧更新。SWD 读数仅供观察，不参与电机识别或控制。 */
 static void probe_rx(CAN_Channel_t ch, const BspCanFrame *rx, uint32_t tick)
 {
-    ++g_can_probe.total_rx_frames[ch];
+    ++s_can_probe_live.total_rx_frames[ch];
     uint16_t id = rx->is_standard_frame ? (uint16_t)rx->standard_id : UINT16_MAX;
     const uint8_t *data = rx->data;
     if (rx->is_data_frame && rx->length == 8U && id >= 0x201U && id <= 0x20BU) {
-        volatile CanProbeDjiSlot *slot = &g_can_probe.dji[ch][id - 0x201U];
+        CanProbeDjiSlot *slot = &s_can_probe_live.dji[ch][id - 0x201U];
         slot->last_tick_ms = tick;
         slot->angle_raw = (uint16_t)((data[0] << 8) | data[1]);
         slot->speed_rpm = (int16_t)((data[2] << 8) | data[3]);
@@ -44,7 +72,7 @@ static void probe_rx(CAN_Channel_t ch, const BspCanFrame *rx, uint32_t tick)
 
     /* 其余 ID 按首次出现顺序保留，满后新 ID 只计入总数。 */
     for (unsigned i = 0; i < CAN_PROBE_OTHER_COUNT; ++i) {
-        volatile CanProbeOtherSlot *slot = &g_can_probe.other[i];
+        CanProbeOtherSlot *slot = &s_can_probe_live.other[i];
         if (slot->rx_count && (slot->channel != ch || slot->std_id != id)) continue;
         slot->channel = (uint8_t)ch;
         slot->std_id = id;

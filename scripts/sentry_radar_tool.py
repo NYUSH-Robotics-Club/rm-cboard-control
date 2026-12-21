@@ -176,12 +176,7 @@ class RadarTelemetryParser:
 
 def prompt(msg: str, default: str = "") -> str:
     hint = f" {DIM}[{default}]{RESET}" if default else ""
-    try:
-        val = input(f"  {msg}{hint}: ").strip()
-        return val if val else default
-    except (EOFError, KeyboardInterrupt):
-        print()
-        return ""
+    return input(f"  {msg}{hint}: ").strip() or default
 
 
 def pick_port() -> str:
@@ -222,6 +217,7 @@ class RadarCommandState:
     yaw_deg: float = 0.0
     enabled: bool = False
     rate_hz: float = 20.0
+    deadline: float | None = None
 
 
 class RadarTool:
@@ -229,54 +225,54 @@ class RadarTool:
         self.ser = ser
         self.state = RadarCommandState()
         self.running = True
-        self.lock = threading.Lock()
+        self.lock = threading.Condition()
         self.parser = RadarTelemetryParser()
         self.last_game_status: tuple[int, int] | None = None
         self.last_robot_status: tuple[int, int, int, int, int] | None = None
-        self.sender_thread = threading.Thread(target=self.sender_loop, daemon=True)
-        self.reader_thread = threading.Thread(target=self.reader_loop, daemon=True)
+        self.sender_thread = threading.Thread(target=self._worker, args=(self.sender_loop,), daemon=True)
+        self.reader_thread = threading.Thread(target=self._worker, args=(self.reader_loop,), daemon=True)
 
     def start(self) -> None:
         self.sender_thread.start()
         self.reader_thread.start()
 
+    def _worker(self, loop) -> None:
+        try:
+            loop()
+        except Exception as exc:
+            with self.lock:
+                self.running = False
+                self.stop_command()
+            print(f"Radar link failed: {exc}", file=sys.stderr)
+
     def stop(self) -> None:
         with self.lock:
-            self.state.enabled = False
             self.running = False
+            self.stop_command()
         self.sender_thread.join(timeout=0.5)
         self.reader_thread.join(timeout=0.5)
 
     def sender_loop(self) -> None:
-        while self.running:
-            with self.lock:
-                state = RadarCommandState(
-                    vx=self.state.vx,
-                    vy=self.state.vy,
-                    wz=self.state.wz,
-                    yaw_deg=self.state.yaw_deg,
-                    enabled=self.state.enabled,
-                    rate_hz=self.state.rate_hz,
-                )
-            if state.enabled:
-                frame = build_radar_cmd_frame(state.vx, state.vy, state.wz, state.yaw_deg)
-                try:
-                    self.ser.write(frame)
-                    self.ser.flush()
-                except serial.SerialException:
-                    self.running = False
-                    return
-            period_s = 1.0 / max(1.0, state.rate_hz)
-            time.sleep(period_s)
+        # Serialize writes with stop_command so no old frame can follow a stop.
+        with self.lock:
+            while self.running:
+                state = self.state
+                if not state.enabled:
+                    self.lock.wait()
+                    continue
+                if state.deadline is not None and time.monotonic() >= state.deadline:
+                    self.stop_command()
+                    continue
+                self.ser.write(build_radar_cmd_frame(state.vx, state.vy, state.wz, state.yaw_deg))
+                self.ser.flush()
+                delay = 1.0 / state.rate_hz
+                if state.deadline is not None:
+                    delay = min(delay, state.deadline - time.monotonic())
+                self.lock.wait(max(0.0, delay))
 
     def reader_loop(self) -> None:
         while self.running:
-            try:
-                chunk = self.ser.read(max(self.ser.in_waiting, 1))
-            except serial.SerialException as exc:
-                print(f"\n  {YELLOW}Radar link closed: {exc}{RESET}")
-                self.running = False
-                return
+            chunk = self.ser.read(max(self.ser.in_waiting, 1))
             if not chunk:
                 continue
             for kind, payload in self.parser.feed(chunk):
@@ -323,25 +319,34 @@ class RadarTool:
                             f"team={team} attacked={is_attacked}"
                         )
 
-    def set_command(self, vx: float, vy: float, wz: float, yaw_deg: float = 0.0) -> None:
+    def set_command(self, vx: float, vy: float, wz: float, yaw_deg: float = 0.0,
+                    *, duration_s: float | None = None) -> None:
         with self.lock:
+            if not self.running:
+                return
+            self.state.deadline = None if duration_s is None else time.monotonic() + duration_s
             self.state.vx = vx
             self.state.vy = vy
             self.state.wz = wz
             self.state.yaw_deg = yaw_deg
             self.state.enabled = True
+            self.lock.notify_all()
 
     def set_rate(self, rate_hz: float) -> None:
         with self.lock:
             self.state.rate_hz = max(1.0, rate_hz)
+            self.lock.notify_all()
 
     def stop_command(self) -> None:
         with self.lock:
-            self.state.vx = 0.0
-            self.state.vy = 0.0
-            self.state.wz = 0.0
-            self.state.yaw_deg = 0.0
-            self.state.enabled = False
+            self.state = RadarCommandState(rate_hz=self.state.rate_hz)
+            self.lock.notify_all()
+            try:
+                self.ser.write(build_radar_cmd_frame(0.0, 0.0, 0.0, 0.0))
+                self.ser.flush()
+            except OSError as exc:
+                self.running = False
+                print(f"Stop frame failed: {exc}", file=sys.stderr)
 
     def print_state(self) -> None:
         with self.lock:
@@ -367,8 +372,8 @@ def print_help() -> None:
 
 def parse_float(text: str) -> float:
     value = float(text)
-    if not math.isfinite(value):
-        raise ValueError("value must be finite")
+    if not math.isfinite(value) or abs(value) > 3.4028234663852886e38:
+        raise ValueError("value must fit a finite float32")
     return value
 
 
@@ -394,62 +399,59 @@ def main() -> None:
 
     with ser:
         tool = RadarTool(ser)
-        tool.start()
-        print(f"\n  {GREEN}Opened {port} @ {baud}{RESET}")
-        print(f"  {DIM}Connect this to the bridge Radar PTY. Telemetry prints asynchronously.{RESET}")
-        print_help()
-        while tool.running:
-            raw = prompt(f"\n  {BOLD}>{RESET}")
-            if not raw:
-                continue
-            parts = raw.split()
-            cmd = parts[0].lower()
-            try:
-                if cmd == "set" and len(parts) in (4, 5):
-                    yaw_deg = parse_float(parts[4]) if len(parts) == 5 else 0.0
-                    tool.set_command(
-                        parse_float(parts[1]),
-                        parse_float(parts[2]),
-                        parse_float(parts[3]),
-                        yaw_deg,
-                    )
-                    tool.print_state()
-                elif cmd == "stop" and len(parts) == 1:
+        try:
+            tool.start()
+            print(f"\n  {GREEN}Opened {port} @ {baud}{RESET}")
+            print(f"  {DIM}Connect this to the bridge Radar PTY. Telemetry prints asynchronously.{RESET}")
+            print_help()
+            while tool.running:
+                raw = prompt(f"\n  {BOLD}>{RESET}")
+                if not raw:
+                    continue
+                parts = raw.split()
+                cmd = parts[0].lower()
+                try:
+                    if cmd == "set" and len(parts) in (4, 5):
+                        yaw_deg = parse_float(parts[4]) if len(parts) == 5 else 0.0
+                        tool.set_command(
+                            parse_float(parts[1]),
+                            parse_float(parts[2]),
+                            parse_float(parts[3]),
+                            yaw_deg,
+                        )
+                        tool.print_state()
+                    elif cmd == "stop" and len(parts) == 1:
+                        tool.stop_command()
+                        tool.print_state()
+                    elif cmd == "rate" and len(parts) == 2:
+                        tool.set_rate(parse_float(parts[1]))
+                        tool.print_state()
+                    elif cmd == "state" and len(parts) == 1:
+                        tool.print_state()
+                    elif cmd == "pulse" and len(parts) == 5:
+                        vx, vy, wz, duration_s = map(parse_float, parts[1:])
+                        if duration_s <= 0:
+                            raise ValueError("pulse duration must be positive")
+                        tool.set_command(vx, vy, wz, duration_s=duration_s)
+                        tool.print_state()
+                    elif cmd in ("help", "?"):
+                        print_help()
+                    elif cmd in ("quit", "exit", "q"):
+                        break
+                    else:
+                        tool.stop_command()
+                        print(f"  {RED}Unknown command.{RESET}")
+                        print_help()
+                except ValueError as exc:
                     tool.stop_command()
-                    tool.print_state()
-                elif cmd == "rate" and len(parts) == 2:
-                    tool.set_rate(parse_float(parts[1]))
-                    tool.print_state()
-                elif cmd == "state" and len(parts) == 1:
-                    tool.print_state()
-                elif cmd == "pulse" and len(parts) == 5:
-                    tool.set_command(
-                        parse_float(parts[1]),
-                        parse_float(parts[2]),
-                        parse_float(parts[3]),
-                        0.0,
-                    )
-                    duration_s = max(0.05, parse_float(parts[4]))
-                    tool.print_state()
-                    time.sleep(duration_s)
-                    tool.stop_command()
-                    tool.print_state()
-                elif cmd in ("help", "?"):
-                    print_help()
-                elif cmd in ("quit", "exit", "q"):
-                    break
-                else:
-                    print(f"  {RED}Unknown command.{RESET}")
-                    print_help()
-            except ValueError as exc:
-                print(f"  {RED}Invalid input: {exc}{RESET}")
-
-        tool.stop()
+                    print(f"  {RED}Invalid input: {exc}{RESET}")
+        finally:
+            tool.stop()
     print(f"\n  {DIM}Port closed. Bye!{RESET}")
 
 
 if __name__ == "__main__":
     try:
         main()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):
         print(f"\n  {DIM}Interrupted. Bye!{RESET}")

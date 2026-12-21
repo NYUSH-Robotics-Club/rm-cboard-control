@@ -104,7 +104,7 @@ static void test_can_probe(const RobotConfig_t *robot)
     MsgEvent queue[32];
     MsgCenter_Init(queue, 32);
     assert(g_can_probe.magic == 0x43414E50U && g_can_probe.version == 1U &&
-           g_can_probe.size_bytes == 528U);
+           g_can_probe.size_bytes == 532U && g_can_probe.seq == 0);
     receive_tick = 999;
     received_frame = (BspCanFrame){.is_standard_frame=true, .is_data_frame=true,
         .length=8, .data={3, 0xe7, 0xff, 0x85, 0xfe, 0xbf, 40, 0}};
@@ -118,6 +118,11 @@ static void test_can_probe(const RobotConfig_t *robot)
             received_frame.standard_id = 0x201U + i;
             frame_ready = true;
             CAN_Manager_ProcessCallback(manager, manager->hcan);
+        }
+        assert(g_can_probe.seq == 2U * ch && !g_can_probe.total_rx_frames[ch]);
+        CanProbe_Publish(20U * ch);
+        assert(g_can_probe.seq == 2U * (ch + 1U));
+        for (unsigned i = 0; i < 11; ++i) {
             const volatile CanProbeDjiSlot *slot = &g_can_probe.dji[ch][i];
             assert(slot->valid && slot->rx_count == 1 && slot->last_tick_ms == 999);
             assert(slot->angle_raw == 999 && slot->speed_rpm == -123 &&
@@ -134,14 +139,20 @@ static void test_can_probe(const RobotConfig_t *robot)
         CAN_Manager_t *manager = i == 1 ? &can2_manager : &can1_manager;
         CAN_Manager_ProcessCallback(manager, manager->hcan);
     }
+    CanProbe_Publish(39U);
+    assert(g_can_probe.seq == 4U && !g_can_probe.other[0].rx_count);
+    CanProbe_Publish(40U);
     const volatile CanProbeOtherSlot *other = g_can_probe.other;
     assert(other[0].channel == 0 && other[0].std_id == 0x321 && other[0].rx_count == 2);
     assert(other[0].dlc == 2 && other[0].data[0] == 2 && other[0].data[2] == 0);
     assert(other[1].channel == 1 && other[1].std_id == 0x321 && other[1].rx_count == 1);
+    assert(g_can_probe.seq == 6U);
     assert(g_can_probe.total_rx_frames[0] == 13 && g_can_probe.total_rx_frames[1] == 12);
     assert(count == 0);
     CanProbe_Reset();
     assert(!g_can_probe.dji[0][0].valid && !other[0].rx_count && !g_can_probe.total_rx_frames[1]);
+    CanProbe_Publish(40U);
+    assert(g_can_probe.seq == 2U && !other[0].rx_count && !g_can_probe.total_rx_frames[0]);
     puts("CAN probe: PASS");
 }
 

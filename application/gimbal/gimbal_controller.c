@@ -531,6 +531,7 @@ int16_t GimbalController_YawControlWithCompensation(float rate_normalized,
     bool scan_active = isfinite(s_last_cmd.yaw_speed_cap_rpm) && s_last_cmd.yaw_speed_cap_rpm > 0.0f;
     bool scan_ended = s_scan_was_active && !scan_active;
     if (scan_ended) {
+      PID_Reset(outer_pid); /* Drop the divided loop’s held scan speed immediately. */
       /* An explicit stop or expired SX command holds the measured angle,
        * rather than chasing the last scan target after the rate becomes zero. */
       s_yaw_reference.target_ticks = s_yaw_reference.position_ticks;

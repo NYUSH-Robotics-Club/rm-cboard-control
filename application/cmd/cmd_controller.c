@@ -144,7 +144,8 @@ static void apply_navigation(const NavBridgeConfig *nav, const SentryBridgeComma
                           rc->ch[3] < -3 || rc->ch[3] > 3 ||
                           rc->ch[4] < -15 || rc->ch[4] > 15;
     bool localization_only = (flags & SX_RELOCALIZE) && !(flags & SX_NAV_YAW);
-    if (!manual_chassis && (s_input.remote_online || !localization_only)) {
+    bool stationary = fabsf(cmd->vx) < 1e-4f && fabsf(cmd->vy) < 1e-4f && fabsf(cmd->wz) < 1e-4f;
+    if (!stationary && !manual_chassis && (s_input.remote_online || !localization_only)) {
         /* Invalid navigation must also cancel an RC spin request. */
         ChassisCmd chassis = {0};
         if (fabsf(cmd->wz) <= 1.0f && fabsf(cmd->vx) <= 1.0f && fabsf(cmd->vy) <= 1.0f &&

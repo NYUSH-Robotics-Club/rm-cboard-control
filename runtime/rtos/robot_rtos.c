@@ -9,6 +9,7 @@
 #include "app_subscriptions.h"
 #include "bsp_time.h"
 #include "can_manager.h"
+#include "can_probe.h"
 #include "gyro_data.h"
 #include "logger.h"
 #include "message_center.h"
@@ -71,6 +72,7 @@ static void control_task(void *argument)
         MotorOfflineAlarm_Task(BspTime_NowMs());
         /* Dispatch has already flushed motor mailboxes. Telemetry must never
          * sit between current computation and its hardware submission. */
+        CanProbe_Publish(now_ms);
         Dashboard_Task(BspTime_NowMs());
         log_can_health(now_ms);
 

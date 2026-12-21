@@ -4,10 +4,12 @@ import io
 from pathlib import Path
 import socket
 import struct
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gimbal_monitor as monitor
 
 
@@ -180,6 +182,13 @@ class SnapshotTests(unittest.TestCase):
         self.assertNotIn('flash_checked', options)
         with self.assertRaises(monitor.fw.Failure):
             monitor.openocd_command('openocd', 'x; reset', 4567)
+
+    def test_reject_wrong_optional_size(self):
+        nm = '20000100 00000214 B g_can_probe\n20000000 00000004 B uwTick\n20001000 00000020 B g_imu_monitor'
+        with patch.object(monitor.subprocess, 'check_output', return_value=nm):
+            with self.assertRaisesRegex(monitor.fw.Failure, 'g_imu_monitor'):
+                monitor.local_image('firmware.elf', 'gcc', Path('.'), 'g_can_probe', (532,),
+                                    optional={'g_imu_monitor': 36})
 
     def test_argument_validation(self):
         for args in (['--hz', 'nan'], ['--hz', '0'], ['--duration', '-1'], ['--swd-khz', '999']):

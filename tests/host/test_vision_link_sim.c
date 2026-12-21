@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "command_router.h"
+#include "robot_config.h"
 #include "app_runtime.h"
 #include "logger.h"
 #include "sensor_messages.h"
@@ -20,9 +21,14 @@ static uint32_t now;
 uint32_t BspTime_NowMs(void) { return now; }
 
 static unsigned seasky_sent, st_sent;
+static const uint8_t *in_flight;
+static bool busy;
 void Logger_Log(LogTag_t t, LogLevel_t l, const char *f, ...) { (void)t; (void)l; (void)f; }
 bool BspUsb_Write(const uint8_t *data, uint16_t length)
 {
+    assert(data != in_flight);
+    if (busy) return false;
+    in_flight = data;
     if (length == SENTRY_BRIDGE_ST_SIZE) {
         float cmd, real;
         memcpy(&cmd, data+2, sizeof(cmd));
@@ -139,14 +145,20 @@ int main(void)
     assert(!VisionComm_GetSentryCommand(&command));
     VisionComm_RxCallback(stream+1, sizeof(stream)-1);
     dispatch_vision();
-    assert(VisionComm_GetSentryCommand(&command) && target_count == 2);
+    assert(target_count == 2);
+    bool nav = RobotConfig_Get()->nav_bridge != NULL;
+    assert(VisionComm_GetSentryCommand(&command) == nav);
     VisionComm_SetSentryCommandTelemetry(.5f, 0, 0);
     VisionComm_SetSentryMeasuredVelocity(.25f, 0, 0);
     for (unsigned i = 1; i <= 100; ++i) {
         imu_tick();
-        assert(st_sent == i/2 && seasky_sent == 100 + (i+1)/2);
-        assert(VisionComm_GetSentryCommand(&command) == (i <= 25));
+        assert(st_sent == (nav ? i/2 : 0) && seasky_sent == 100 + i - st_sent);
+        assert(VisionComm_GetSentryCommand(&command) == (nav && i <= 25));
     }
+    VisionComm_Send();
+    busy = true;
+    VisionComm_Send();
+    VisionComm_Send();
     puts("vision link simulation: PASS (SP rejected; Seasky routed; CRC, timeout, invalid and RC loss safe)");
     return 0;
 }

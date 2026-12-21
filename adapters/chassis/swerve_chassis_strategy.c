@@ -24,6 +24,7 @@ static bool valid_config(const SwerveChassisConfig *c)
         !(c->drive_output_deadband_rpm >= 0 && c->drive_output_deadband_rpm < c->drive_max_rpm) ||
         !positive(c->steer_max_delta_deg) || c->steer_max_delta_deg > 180 ||
         !(c->steer_deadband_deg >= 0 && c->steer_deadband_deg < c->steer_max_delta_deg) ||
+        !(c->steer_drive_gate_deg > c->steer_deadband_deg && c->steer_drive_gate_deg <= 180.0f) ||
         !positive(c->steer_speed_limit_rpm) || !positive(c->steer_alignment_threshold_ticks) ||
         c->steer_alignment_threshold_ticks >= 4096 || !c->steer_alignment_timeout_ms ||
         !c->steer_alignment_stable_cycles || !positive(c->spin_translate_scale) ||
@@ -70,7 +71,7 @@ static RobotStatus compute(const ChassisKinematicsInput *in, ChassisKinematicsOu
     float mag = hypotf(in->vx, in->vy);
     if (!isfinite(mag)) return ROBOT_STATUS_INVALID_ARGUMENT;
     float spin = fmaxf(-1, fminf(1, in->wz)) * c->spin_drive_rpm;
-    bool mix = in->spin_mode && c->enable_spin_translate_mix;
+    bool mix = c->enable_spin_translate_mix && (in->spin_mode || fabsf(in->wz) > 0.05f);
     bool tangent = in->spin_mode ? mag <= c->spin_to_translate_deadband : fabsf(in->wz) > 0.1f;
     ChassisKinematicsOutput result = {.drive_count = SWERVE_MODULE_COUNT,
                                        .steer_count = SWERVE_MODULE_COUNT};

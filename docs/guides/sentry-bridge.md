@@ -1,6 +1,9 @@
 # Navigation and vision over USB CDC
 
-Both robot profiles enable the bridge. Only the bridge opens the physical serial
+Only `sentry_swerve` enables the bridge. `infantry_standard` ignores SX, requires
+RC and keeps Seasky at a nominal 100 Hz.
+
+Only the bridge opens the physical serial
 port. Connect a Seasky client to `/tmp/nyush-rm-sentry-vision` and a navigation
 sender to `/tmp/nyush-rm-sentry-radar`. The radar PTY accepts legacy 19-byte
 A5 5A velocity and 16-byte A3 control frames. The interactive radar tool
@@ -45,15 +48,17 @@ pitch fields are reserved. Only search pitch may be NaN.
 | 0x40 | Autonomy keepalive required without RC |
 | 0x80 | Nav2 yaw, permits simultaneous translation |
 
-Without 0x20 or 0x80 only the sentry profile permits behavior-tree scans.
-Both profiles reject scan rates above 120 deg/s in magnitude. The speed
+Without 0x20 or 0x80 the sentry permits behavior-tree scans.
+It rejects scan rates above 120 deg/s in magnitude. The speed
 reference is capped at the requested magnitude divided by six in RPM.
 Manual gimbal sticks, vision, spin hold and exit braking take priority.
 
 Manual chassis sticks and dial take priority over navigation. The latest
 valid SX expires after 250 ms. Without RC, keep 0x40 fresh and request zero
 chassis speed for 500 ms to re-arm after CAN recovery. The arming cycle
-remains disabled. Shooter requests are always disabled without RC.
+remains disabled. A stationary SX leaves chassis control unchanged. The chassis
+stays disabled without RC or with neutral sticks outside spin mode. Active RC
+spin and manual commands keep priority. The shooter stays disabled without RC.
 
 ## Feedback and calibration
 
@@ -67,8 +72,7 @@ stage_remain_time:u16 robot_id current_hp:u16 shooter_heat:u16 team_color is_att
 
 Command values reflect the routed chassis command before wheel saturation.
 Sentry real values estimate normalized body motion from rotor RPM and
-steering encoders. Missing or stale feedback gives zero. Infantry real
-values and unconnected referee fields remain zero. The reference bridge's
+steering encoders. Missing or stale feedback gives zero. Unconnected referee fields remain zero. The reference bridge's
 ROS odometry output integrates these values and may fall back to command
 values. It has no metric calibration. Keep navigation on independently
 validated localization.
@@ -77,6 +81,10 @@ The sentry profile pairs CAN1 drive IDs 4/3 with steer IDs 5/6 at 1084/6530
 ticks. Confirm yaw forward 5736 and sign +1, steering zeros, wheel directions
 and pitch limits 2775–3981 on the bench. First enabled control with all four
 feedback events aligns steering with zero drive for ten consecutive cycles
-within 100 ticks or until 5 s elapse. Timeout permits subsequent driving
-even if steering has not settled. A lost motor stops all four and requires
-alignment again. Infantry keeps its 0.07 m omni wheels and independent PIDs.
+within 100 ticks. A 5 s timeout stops all four motors until the chassis is
+disabled and re-enabled. CAN disarm or lost feedback requires fresh alignment.
+During motion, either steering error above 45° suppresses both drives.
+
+Use `python3 tools/can_calibrate.py --robot sentry_swerve --with-imu --mode watch`
+to inspect CAN, IMU and steering in one read-only ST-Link session. Each snapshot
+has its own tick and sequence guard. Check the ticks for sampling skew.

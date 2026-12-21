@@ -3,6 +3,8 @@
  * 角度和角速度的方向约定必须与控制器保持一致。
  */
 #include "gyro_data.h"
+#include "imu_monitor.h"
+#include <stdatomic.h>
 #include "bmi088driver.h"
 #include "wt61c.h"
 #include "printing.h"
@@ -12,6 +14,8 @@
 #include "buzzer.h"
 #include "bsp_time.h"
 #include <math.h>
+
+volatile ImuMonitorSnapshot g_imu_monitor;
 
 static float gyro[3];
 static float accel[3];
@@ -109,6 +113,8 @@ void gyro_calibrate(void)
 
     uint32_t start_time = BspTime_NowMs();
     uint16_t cali_count = 0;
+    calibrated = 0;
+    accel_scale = 1.0f;
 
     float gyro_max[3], gyro_min[3];
     float gyro_diff[3];
@@ -133,28 +139,8 @@ void gyro_calibrate(void)
     USB_CDC_Printf("[BMI088] Starting calibration, keep IMU still for 2 seconds...\r\n");
     Buzzer_PlayBeep();
 
-    // do-while循环：重试直到校准成功或超时
-    do {
-        // 检查超时或重试次数
-        if (BspTime_NowMs() - start_time > CALIB_TIMEOUT_MS || cali_count >= MAX_RETRY) {
-            if (cali_count >= MAX_RETRY) {
-                USB_CDC_Printf("[BMI088] Max retry reached! Using last attempt values.\r\n");
-                // 使用最后一次尝试的值（总比默认值好）
-                accel_scale = GRAVITY_ACCEL / g_norm;
-                calibrated = 1;
-            } else {
-                USB_CDC_Printf("[BMI088] Calibration timeout! Using default values.\r\n");
-                gyro_offset[0] = 0.0f;
-                gyro_offset[1] = 0.0f;
-                gyro_offset[2] = 0.0f;
-                g_norm = GRAVITY_ACCEL;  // 使用标准重力加速度
-                accel_scale = 1.0f;
-                temp = 40.0f;
-                calibrated = 0;
-            }
-            break;
-        }
-
+    /* 第三次仍可成功。超时或耗尽重试次数时不采用运动中的零偏。 */
+    while (cali_count < MAX_RETRY && BspTime_NowMs() - start_time <= CALIB_TIMEOUT_MS) {
         if (cali_count > 0) {
             BspTime_DelayMs(100);  // 重试前延时100ms
         }
@@ -167,7 +153,7 @@ void gyro_calibrate(void)
 
         USB_CDC_Printf("[BMI088] Attempt %d: Collecting %d samples...\r\n", cali_count + 1, CALIB_SAMPLES);
 
-        // 采集2000个样本
+        uint16_t samples_collected = 0;
         for (uint16_t i = 0; i < CALIB_SAMPLES; i++) {
             BMI088_read(gyro, accel, &temp);
 
@@ -186,6 +172,7 @@ void gyro_calibrate(void)
             gyro_offset[0] += gyro[0];
             gyro_offset[1] += gyro[1];
             gyro_offset[2] += gyro[2];
+            ++samples_collected;
 
             // 记录最大最小值
             if (i == 0) {
@@ -232,11 +219,12 @@ void gyro_calibrate(void)
             BspTime_DelayMs(1);  // 1ms间隔
         }
 
-        // 计算平均值和最终差值
-        g_norm /= (float)CALIB_SAMPLES;
-        gyro_offset[0] /= (float)CALIB_SAMPLES;
-        gyro_offset[1] /= (float)CALIB_SAMPLES;
-        gyro_offset[2] /= (float)CALIB_SAMPLES;
+        /* 运动检查可能提前结束本次采集。 */
+        if (!samples_collected) break;
+        g_norm /= (float)samples_collected;
+        gyro_offset[0] /= (float)samples_collected;
+        gyro_offset[1] /= (float)samples_collected;
+        gyro_offset[2] /= (float)samples_collected;
 
         // 计算最终差值用于检查
         g_norm_diff = g_norm_max - g_norm_min;
@@ -249,24 +237,21 @@ void gyro_calibrate(void)
 
         cali_count++;
 
-    } while (g_norm_diff > 0.5f ||                                    // 重力范数变化 < 0.5 m/s²
-             fabsf(g_norm - GRAVITY_ACCEL) > 0.5f ||              // gNorm应该接近9.8 m/s²
-             gyro_diff[0] > 0.15f ||
-             gyro_diff[1] > 0.15f ||
-             gyro_diff[2] > 0.15f ||
-             fabsf(gyro_offset[0]) > 0.01f ||  // 零偏阈值收紧到0.01（与basic_framework一致）
-             fabsf(gyro_offset[1]) > 0.01f ||
-             fabsf(gyro_offset[2]) > 0.01f);
-
-    // 如果成功退出循环（不是因为超时/重试），设置校准成功标志
-    if (!calibrated && (BspTime_NowMs() - start_time <= CALIB_TIMEOUT_MS && cali_count < MAX_RETRY)) {
-        calibrated = 1;
+        if (samples_collected == CALIB_SAMPLES && isfinite(g_norm) && g_norm > 1.0f &&
+            fabsf(g_norm - GRAVITY_ACCEL) <= 0.5f && g_norm_diff <= 0.5f &&
+            gyro_diff[0] <= 0.15f && gyro_diff[1] <= 0.15f && gyro_diff[2] <= 0.15f &&
+            fabsf(gyro_offset[0]) <= 0.01f && fabsf(gyro_offset[1]) <= 0.01f &&
+            fabsf(gyro_offset[2]) <= 0.01f && BspTime_NowMs() - start_time <= CALIB_TIMEOUT_MS) {
+            accel_scale = GRAVITY_ACCEL / g_norm;
+            calibrated = 1;
+            break;
+        }
     }
 
-    // 计算加速度计缩放系数（无论是否校准成功都要设置，避免使用未初始化的值）
-    if (calibrated) {
-        // gNorm是m/s²，accel_scale用于校准（理想情况下接近1.0）
-        accel_scale = GRAVITY_ACCEL / g_norm;  // 应该接近1.0
+    if (!calibrated) {
+        gyro_offset[0] = gyro_offset[1] = gyro_offset[2] = 0.0f;
+        USB_CDC_Printf("[BMI088] Calibration failed, using default scale and offsets.\r\n");
+    } else {
         USB_CDC_Printf("[BMI088] ===== Calibration SUCCESS (attempts: %d) =====\r\n", cali_count);
         USB_CDC_Printf("Gyro offset: gx=%.6f, gy=%.6f, gz=%.6f rad/s\r\n",
                        gyro_offset[0], gyro_offset[1], gyro_offset[2]);
@@ -393,6 +378,23 @@ void gyro_data_update(SensorData *sensor_data)
     sensor_data->c_az = d->az;
 
     (void)MsgCenter_Publish(TOPIC_IMU_UPDATE, sensor_data, sizeof(*sensor_data));
+
+    volatile ImuMonitorSnapshot *m = &g_imu_monitor;
+    ++m->seq;
+    atomic_thread_fence(memory_order_seq_cst);
+    m->magic = 0x494D554DU;
+    m->version = 1U;
+    m->size_bytes = sizeof(*m);
+    m->tick_ms = current_tick;
+    m->yaw_deg = sensor_data->yaw;
+    m->pitch_deg = sensor_data->pitch;
+    m->roll_deg = sensor_data->roll;
+    m->gyro_z_deg_s = sensor_data->g_gz * RAD_TO_DEG;
+    m->calibrated = calibrated;
+    m->valid = isfinite(m->yaw_deg) && isfinite(m->pitch_deg) &&
+               isfinite(m->roll_deg) && isfinite(m->gyro_z_deg_s);
+    atomic_thread_fence(memory_order_seq_cst);
+    ++m->seq;
 }
 
 void WT61C_OnNewData(const WT61C_Data *d)

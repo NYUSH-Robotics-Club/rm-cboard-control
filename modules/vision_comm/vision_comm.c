@@ -240,7 +240,8 @@ void VisionComm_SetAltitude(float yaw, float pitch, float roll)
 void VisionComm_Send(void)
 {
     static uint16_t flag_register;
-    static uint8_t send_buff[VISION_SEND_SIZE];
+    static uint8_t send_buff[2][VISION_SEND_SIZE];
+    static unsigned next;
     static uint16_t tx_len;
 
     // Set flag register (example)
@@ -251,12 +252,13 @@ void VisionComm_Send(void)
                           flag_register,
                           &send_data.yaw,       // 3 floats: yaw, pitch, roll
                           3,
-                          send_buff,
+                          send_buff[next],
                           &tx_len);
 
     // Send via USB CDC
     // Update send statistics only when USB accepted the frame.
-    if (BspUsb_Write(send_buff, tx_len)) {
+    if (BspUsb_Write(send_buff[next], tx_len)) {
+        next ^= 1U; /* CDC retains the accepted buffer until completion. */
         g_diag.total_sent++;
     }
 }

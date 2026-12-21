@@ -1,5 +1,7 @@
 /* 双舵轮控制。模块顺序由车型指定，反馈和 PID 状态由控制任务独占。 */
 #include "chassis_controller.h"
+#include "sentry_monitor.h"
+#include <stdatomic.h>
 #include "bsp_can.h"
 #include "bsp_time.h"
 #include "chassis_strategy.h"
@@ -18,10 +20,12 @@
 typedef struct {
     bool started;
     bool complete;
+    bool fault;
     uint32_t start_ms;
     uint16_t stable_cycles;
 } SentrySteerAlign;
 
+volatile SentryMonitorSnapshot g_sentry_monitor;
 static SentrySteerAlign s_align;
 static ChassisCmd s_last_cmd;
 static ChassisController s_ctrl;
@@ -73,7 +77,7 @@ void ChassisController_Init(ChassisController *c)
             d->motor_id != m->drive_motor_id || s->motor_id != m->steer_motor_id ||
             s->direction != 1 || s->protocol.dji.gm6020_mode != GM6020_COMMAND_VOLTAGE ||
             s->limits.gm6020.initial_angle != m->steer_init_ticks ||
-            !isfinite(d->limits.m3508.speed_limit) || d->limits.m3508.speed_limit <= 0 ||
+            !(d->limits.m3508.speed_limit > 0 && d->limits.m3508.speed_limit <= INT16_MAX) ||
             !init_pid(&c->speed_pids[i], &d->pid_outer) ||
             !init_pid(&c->steer_pids[i], &s->pid_outer) ||
             !init_pid(&c->steer_speed_pids[i], &s->pid_inner)) return;
@@ -96,11 +100,37 @@ static void reset_drive(ChassisController *c, unsigned i)
     c->target_speeds[i] = 0;
 }
 
+static void publish_monitor(const ChassisController *c, uint32_t now, const float *errors, bool gated)
+{
+    volatile SentryMonitorSnapshot *m = &g_sentry_monitor;
+    ++m->seq;
+    atomic_thread_fence(memory_order_seq_cst);
+    m->magic = 0x53454E4DU;
+    m->version = 1U;
+    m->size_bytes = sizeof(*m);
+    m->tick_ms = now;
+    for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
+        m->steer_target_ticks[i] = (uint16_t)c->steer_target_angles[i];
+        m->steer_error_deg[i] = errors ? errors[i] / TICKS_PER_DEG : 0.0f;
+        m->steer_voltage[i] = c->steer_output_currents[i];
+        m->drive_target_rpm[i] = (int16_t)c->target_speeds[i];
+    }
+    m->align_state = s_align.fault ? 3U : s_align.complete ? 2U : s_align.started ? 1U : 0U;
+    m->running = c->running;
+    m->drive_gated = gated;
+    m->outputs_armed = BspCan_OutputsArmed();
+    atomic_thread_fence(memory_order_seq_cst);
+    ++m->seq;
+}
+
 void ChassisController_Stop(ChassisController *c)
 {
     if (!c) return;
     c->running = false;
-    if (!s_align.complete) s_align = (SentrySteerAlign){0};
+    /* A feedback gap or CAN disarm invalidates alignment but cannot clear a
+     * timeout latch while the command is still enabled. */
+    bool fault = s_align.fault && s_last_cmd.enabled;
+    s_align = (SentrySteerAlign){.fault = fault};
     for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
         reset_drive(c, i);
         PID_Reset(&c->steer_pids[i]);
@@ -110,12 +140,13 @@ void ChassisController_Stop(ChassisController *c)
     }
     /* A broken module map must never redirect a stop to the gimbal. */
     const RobotConfig_t *robot = RobotConfig_Get();
-    if (!robot || !robot->motor_configs) return;
-    for (unsigned i = 0; i < robot->total_motor_count; ++i) {
+    unsigned count = robot && robot->motor_configs ? robot->total_motor_count : 0;
+    for (unsigned i = 0; i < count; ++i) {
         const MotorConfig_t *m = &robot->motor_configs[i];
         if (m->role == MOTOR_ROLE_CHASSIS_DRIVE || m->role == MOTOR_ROLE_CHASSIS_STEER)
             (void)MotorService_CommandCurrent(m->motor_id, 0);
     }
+    publish_monitor(c, BspTime_NowMs(), NULL, fault);
 }
 
 void ChassisController_Update(ChassisController *c, SensorData *sensor)
@@ -160,7 +191,7 @@ static bool feedback_ready(const ChassisController *c, uint32_t now)
 
 static void align_steer(ChassisController *c, uint32_t now)
 {
-    if (s_align.complete) return;
+    if (s_align.complete || s_align.fault) return;
     if (!s_align.started) {
         s_align.started = true;
         s_align.start_ms = now;
@@ -174,8 +205,10 @@ static void align_steer(ChassisController *c, uint32_t now)
         c->target_speeds[i] = 0;
     }
     s_align.stable_cycles = stable ? s_align.stable_cycles + 1U : 0U;
-    s_align.complete = s_align.stable_cycles >= s_swerve->steer_alignment_stable_cycles ||
-        now - s_align.start_ms >= s_swerve->steer_alignment_timeout_ms;
+    if (now - s_align.start_ms >= s_swerve->steer_alignment_timeout_ms)
+        s_align.fault = true;
+    else
+        s_align.complete = s_align.stable_cycles >= s_swerve->steer_alignment_stable_cycles;
 }
 
 static float clamp(float value, float limit)
@@ -187,21 +220,29 @@ void ChassisController_ComputeCurrents(ChassisController *c, uint32_t now)
 {
     if (!c) return;
     bool ready = s_config_valid && feedback_ready(c, now);
-    if (!ready) {
-        VisionComm_SetSentryMeasuredVelocity(0, 0, 0);
-        s_align = (SentrySteerAlign){0};
-    }
+    if (!ready) VisionComm_SetSentryMeasuredVelocity(0, 0, 0);
     if (!ready || !c->running || !s_last_cmd.enabled || !BspCan_OutputsArmed()) {
         ChassisController_Stop(c);
         return;
     }
 
+    bool gated = !s_align.complete;
     align_steer(c, now);
+    if (s_align.fault) {
+        ChassisController_Stop(c);
+        return;
+    }
+    /* Check both unclamped errors before either drive command is issued. */
+    float errors[SWERVE_MODULE_COUNT];
+    for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
+        errors[i] = remainderf(c->steer_target_angles[i] - c->steer_feedbacks[i].angle, 8192.0f);
+        if (fabsf(errors[i]) > s_swerve->steer_drive_gate_deg * TICKS_PER_DEG) gated = true;
+    }
     for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
         uint8_t drive = s_drive[i]->motor_id, steer = s_steer[i]->motor_id;
         Motor_Feedback *d = &c->motor_feedbacks[i], *s = &c->steer_feedbacks[i];
         float target = c->target_speeds[i];
-        if (fabsf(target) <= s_swerve->drive_output_deadband_rpm) {
+        if (gated || fabsf(target) <= s_swerve->drive_output_deadband_rpm) {
             reset_drive(c, i);
         } else {
             float current = PID_Calculate(&c->speed_pids[i], target, d->speed);
@@ -209,7 +250,7 @@ void ChassisController_ComputeCurrents(ChassisController *c, uint32_t now)
                 current = PID_Calculate(&c->current_pids[i], current, d->current);
             c->output_currents[i] = (int16_t)clamp(current, MotorDriver_GetCommandLimit(drive));
         }
-        float error = remainderf(c->steer_target_angles[i] - s->angle, 8192.0f);
+        float error = errors[i];
         float rpm = 0;
         if (fabsf(error) <= s_swerve->steer_deadband_deg * TICKS_PER_DEG) {
             PID_Reset(&c->steer_pids[i]);
@@ -227,6 +268,7 @@ void ChassisController_ComputeCurrents(ChassisController *c, uint32_t now)
             return;
         }
     }
+    publish_monitor(c, now, errors, gated);
 }
 
 void ChassisController_SetTargetSpeeds(ChassisController *c, const float speeds[CHASSIS_MOTOR_COUNT])
@@ -312,7 +354,7 @@ void Sentry_WaitForSteerAlignment(void)
      * cycle may start alignment, so boot normally returns immediately. */
     if (!s_config_valid || !BspCan_OutputsArmed()) return;
     uint32_t start = BspTime_NowMs();
-    while (s_last_cmd.enabled && !s_align.complete && BspCan_OutputsArmed() &&
+    while (s_last_cmd.enabled && !s_align.complete && !s_align.fault && BspCan_OutputsArmed() &&
            BspTime_NowMs() - start < s_swerve->steer_alignment_timeout_ms) {
         MsgCenter_Dispatch();
         BspTime_DelayMs(1U);
