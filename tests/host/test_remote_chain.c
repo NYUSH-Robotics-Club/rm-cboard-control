@@ -462,7 +462,14 @@ int main(void)
         now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
         assert(!can_armed);
     }
-    bridge_command.vx = 0.0f;
+    /* Active scan during CAN-unarmed state must not satisfy neutral qualification. */
+    bridge_command = (SentryBridgeCommand){
+        .control_flags = 0x40U | 0x04U, .scan_yaw_rate_deg_s = 60.0f};
+    for (unsigned i = 0; i < 130; ++i) {
+        now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
+        assert(!can_armed);
+    }
+    bridge_command = (SentryBridgeCommand){.control_flags = 0x40U, .vx = 0.0f};
     for (unsigned i = 0; i <= 125; ++i) {
         now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
         if (i < 125) assert(!can_armed);

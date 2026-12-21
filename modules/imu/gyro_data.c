@@ -277,16 +277,30 @@ void gyro_data_update(SensorData *sensor_data)
         debug_counter++;
     }
 
-    // === 动态计算采样周期 ===
     uint32_t current_tick = BspTime_NowMs();
+
+    /* SPI 陀螺仪芯片 ID 校验失败时禁止把陈旧样本喂给 EKF 或伪装成新鲜有效快照。 */
+    if (!BMI088_ReadChecked(gyro, accel, &temp)) {
+        volatile ImuMonitorSnapshot *m = &g_imu_monitor;
+        ++m->seq;
+        atomic_thread_fence(memory_order_seq_cst);
+        m->magic = 0x494D554DU;
+        m->version = 1U;
+        m->size_bytes = sizeof(*m);
+        m->calibrated = calibrated;
+        m->valid = 0U;
+        atomic_thread_fence(memory_order_seq_cst);
+        ++m->seq;
+        return;
+    }
+
+    // === 动态计算采样周期 ===
     dt = (current_tick - last_update_tick) * 0.001f;  // ms -> s
     last_update_tick = current_tick;
 
     // 限制 dt 范围，防止异常值（0.5ms ~ 20ms）
     if (dt < 0.0005f) dt = 0.0005f;
     if (dt > 0.02f) dt = 0.02f;
-
-    BMI088_read(gyro, accel, &temp);
 
     // 保存原始IMU数据（gyro: rad/s, accel: m/s²）
     sensor_data->g_gx = gyro[0];

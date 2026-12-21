@@ -251,9 +251,9 @@ uint8_t bmi088_gyro_init(void)
     return error;
 }
 
-void BMI088_read(float gyro[3], float accel[3], float *temperate)
+bool BMI088_ReadChecked(float gyro[3], float accel[3], float *temperate)
 {
-    uint8_t buf[8] = {0, 0, 0, 0, 0, 0};
+    uint8_t buf[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     int16_t bmi088_raw_temp;
 
     BMI088_accel_read_muli_reg(BMI088_ACCEL_XOUT_L, buf, 6);
@@ -274,7 +274,8 @@ void BMI088_read(float gyro[3], float accel[3], float *temperate)
     accel[2] = bmi088_raw_temp * BMI088_ACCEL_SEN;
 
     BMI088_gyro_read_muli_reg(BMI088_GYRO_CHIP_ID, buf, 8);
-    if(buf[0] == BMI088_GYRO_CHIP_ID_VALUE)
+    bool gyro_ok = (buf[0] == BMI088_GYRO_CHIP_ID_VALUE);
+    if (gyro_ok)
     {
         bmi088_raw_temp = (int16_t)((buf[3]) << 8) | buf[2];
         gyro[0] = bmi088_raw_temp * BMI088_GYRO_SEN;
@@ -293,6 +294,12 @@ void BMI088_read(float gyro[3], float accel[3], float *temperate)
     }
 
     *temperate = bmi088_raw_temp * BMI088_TEMP_FACTOR + BMI088_TEMP_OFFSET;
+    return gyro_ok;
+}
+
+void BMI088_read(float gyro[3], float accel[3], float *temperate)
+{
+    (void)BMI088_ReadChecked(gyro, accel, temperate);
 }
 
 #if defined(BMI088_USE_SPI)

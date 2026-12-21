@@ -773,6 +773,18 @@ static void test_dual_yaw(void) {
  sentry_step(cmd, true);
  assert(big->pid_inner.target < 0 && outputs[5] < 0);
 
+ /* Fresh vision frame on a moving Big Yaw must NOT double-deduct big_yaw delta. */
+ cmd.vision_valid = true;
+ cmd.vision_yaw_err_rad = 0.05f;
+ ++cmd.vision_frame;
+ big->angle_raw = (uint16_t)((big->angle_raw + 60) % 8192);
+ sentry_step(cmd, true);
+ float expected_vis = fmodf(minor->angle_raw + 0.05f * 8192.0f / (2.0f * (float)M_PI) + 8192.0f, 8192.0f);
+ assert(fabsf(remainderf(minor->angle_target - expected_vis, 8192.0f)) < 0.02f);
+ assert(g_gimbal_monitor.big_yaw.motor_id == 5 &&
+        (g_gimbal_monitor.big_yaw.flags & GIMBAL_MONITOR_CONTROL_ACTIVE) &&
+        !(g_gimbal_monitor.big_yaw.flags & GIMBAL_MONITOR_POSITION_ACTIVE));
+
  /* A large vision correction saturates on either side of the wrapped center. */
  cmd.vision_valid = true;
  for (int sign = -1; sign <= 1; sign += 2) {
@@ -815,12 +827,54 @@ static void test_dual_yaw(void) {
  dy.follow_max_rpm = INFINITY;
  sentry_step(cmd, true);
  assert_gimbal_stopped();
- /* Pitch DISABLED isolates yaw cleanly even when pitch rests outside its soft limits. */
+ /* follow_disabled allows isolated Small-Yaw commissioning while Big Yaw stays zero. */
+ dy.follow_max_rpm = 80.0f;
+ dy.follow_disabled = true;
+ cmd = (GimbalCmd){.enabled = true, .yaw_rate = 0.25f};
+ minor->angle_raw = 100;
+ for (unsigned i = 0; i < 32; ++i) sentry_step(cmd, true);
+ assert(g_gimbal_monitor.startup_ready && outputs[6] != 0 && outputs[5] == 0);
+ assert(!(g_gimbal_monitor.big_yaw.flags & GIMBAL_MONITOR_CONTROL_ACTIVE));
+ dy.follow_disabled = false;
+
+ /* Pitch safe_angle_max (6165) accepts resting 6155 on startup while clamping commanded
+  * targets to angle_max (6135), and faults above safe_angle_max (6166). */
  dy.enabled = false;
+ const float pitch_cmd_max = motors[7].config->limits.gm6020.angle_max;
+ const float pitch_safe_max = motors[7].config->limits.gm6020.safe_angle_max;
+ assert(pitch_cmd_max == 6135.0f && pitch_safe_max == 6165.0f);
+ sentry_step((GimbalCmd){0}, false);
+ motors[7].angle_raw = 6155; /* Resting top stop: inside safe_max, above angle_max. */
+ cmd = (GimbalCmd){.enabled = true, .pitch_rate = 1.0f};
+ for (unsigned i = 0; i < 32; ++i) sentry_step(cmd, false);
+ assert(g_gimbal_monitor.startup_ready && motors[7].angle_target <= pitch_cmd_max);
+ motors[7].angle_raw = (uint16_t)(pitch_safe_max + 1.0f);
+ sentry_step(cmd, false);
+ assert_gimbal_stopped();
+
+ /* Yaw total-output anti-windup: when PID + feedforward saturates in the error direction,
+  * inner_pid.iout must not keep growing. */
+ dy.enabled = false;
+ motors[7].angle_raw = 5549;
+ MotorConfig_t aw_yaw = *motors[5].config;
+ aw_yaw.feedforward = (GimbalFeedforwardConfig){.velocity_gain = 1000.0f, .bias = 0.0f, .output_max = 12000.0f};
+ motors[5].config = &aw_yaw;
+ PID_Init(&motors[5].pid_inner, 100.0f, 1000.0f, 0.0f, 12000.0f, 6500.0f);
+ motors[5].speed_rpm = 0.0f;
+ sentry_step((GimbalCmd){0}, false);
+ cmd = (GimbalCmd){.enabled = true, .yaw_rate = 1.0f};
+ for (unsigned i = 0; i < 32; ++i) sentry_step(cmd, false);
+ assert(g_gimbal_monitor.startup_ready && outputs[5] == 12000);
+ float sat_iout = motors[5].pid_inner.iout;
+ for (unsigned i = 0; i < 10; ++i) sentry_step(cmd, false);
+ assert(motors[5].pid_inner.iout == sat_iout);
+ motors[5].config = MotorService_GetConfig(5);
+
+ /* Pitch DISABLED isolates yaw cleanly even when pitch rests outside safe_angle_max. */
  MotorConfig_t disabled_pitch = *motors[7].config;
  disabled_pitch.control_mode = MOTOR_CONTROL_DISABLED;
  motors[7].config = &disabled_pitch;
- motors[7].angle_raw = 6155; /* Above SENTRY_PITCH_MAX (6120). */
+ motors[7].angle_raw = (uint16_t)(pitch_safe_max + 1.0f);
  cmd = (GimbalCmd){.enabled = true, .yaw_rate = .5f};
  for (unsigned i = 0; i < 32; ++i) sentry_step(cmd, false);
  assert(g_gimbal_monitor.startup_ready && outputs[5] > 0 && outputs[7] == 0);

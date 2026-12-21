@@ -242,7 +242,10 @@ void CmdController_Task(uint32_t current_tick) {
             isfinite(sentry_command.wz) &&
             fabsf(sentry_command.vx) < 0.001f &&
             fabsf(sentry_command.vy) < 0.001f &&
-            fabsf(sentry_command.wz) < 0.001f) neutral = true;
+            fabsf(sentry_command.wz) < 0.001f &&
+            ((sentry_command.control_flags & SX_SCAN_ENABLED) == 0U ||
+             (isfinite(sentry_command.scan_yaw_rate_deg_s) &&
+              fabsf(sentry_command.scan_yaw_rate_deg_s) < 0.001f))) neutral = true;
         if (!neutral) s_neutral_seen = false;
         /* Changing authority restarts the full neutral interval. */
         else if (!s_neutral_seen || s_neutral_from_rc != remote_online) {

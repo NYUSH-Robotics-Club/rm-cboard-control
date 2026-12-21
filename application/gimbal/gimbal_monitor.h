@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include "control_messages.h"
 
-#define GIMBAL_MONITOR_VERSION 2U
+#define GIMBAL_MONITOR_VERSION 3U
 
 enum {
     GIMBAL_MONITOR_PRESENT = 1U,
@@ -55,6 +55,8 @@ typedef struct {
     float yaw_pid_pout, yaw_pid_iout, yaw_pid_dout, yaw_pid_output; /* 原始命令刻度。 */
     float yaw_pid_kp, yaw_pid_ki, yaw_pid_kd;
     float yaw_pid_output_max, yaw_pid_integral_max;
+    /* v3尾部：保留完整v2前缀，追加大yaw独立监控通道，双yaw模式下三轴同采。 */
+    GimbalMonitorAxis big_yaw;
 } GimbalMonitorSnapshot;
 
 /* 由云台消息派发上下文独占写入；调试器只读。禁止ISR或另一个任务修改。 */

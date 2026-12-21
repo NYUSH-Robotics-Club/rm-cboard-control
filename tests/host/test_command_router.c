@@ -96,16 +96,34 @@ static void test_vision_frames(void) {
     CommandRouter_Route(&router,&input,100,&output);
     assert(output.gimbal.vision_frame==2); /* Same ms, new received frame. */
     input.vision_updated=false;
-    CommandRouter_Route(&router,&input,120,&output);
+    CommandRouter_Route(&router,&input,200,&output);
     assert(output.gimbal.vision_valid && output.gimbal.vision_frame==2);
-    CommandRouter_Route(&router,&input,121,&output);
+    CommandRouter_Route(&router,&input,201,&output);
     assert(!output.gimbal.vision_valid);
     input.vision_updated=true;input.vision.pitch_error_rad=NAN;
-    CommandRouter_Route(&router,&input,122,&output);
+    CommandRouter_Route(&router,&input,202,&output);
     assert(!output.gimbal.vision_valid);
     input.vision.pitch_error_rad=0;input.vision.schema_version=0;
-    CommandRouter_Route(&router,&input,123,&output);
+    CommandRouter_Route(&router,&input,203,&output);
     assert(!output.gimbal.vision_valid);
+
+    /* Vision during SPIN rebases spin_hold_yaw_deg to current heading so exit never whips back. */
+    CommandRouter_Init(&router);
+    memset(&input, 0, sizeof(input));
+    input.remote_online = true;
+    input.remote.rc.s[1] = RC_SW_UP;
+    input.sensor.yaw_total_angle = 10.0f;
+    CommandRouter_Route(&router, &input, 1000, &output);
+    assert(output.spin_mode && fabsf(output.spin_hold_yaw_deg - 10.0f) < 1e-4f);
+    input.vision_updated = true;
+    input.vision = (VisionTargetMessage){.schema_version = VISION_TARGET_SCHEMA_VERSION,
+        .valid = true, .target_state = VISION_TARGET_CONVERGING, .yaw_error_rad = 0.05f};
+    input.sensor.yaw_total_angle = 85.0f;
+    CommandRouter_Route(&router, &input, 1050, &output);
+    assert(output.gimbal.vision_valid && fabsf(output.gimbal.yaw_target_memo - 85.0f) < 1e-4f);
+    input.vision_updated = false;
+    CommandRouter_Route(&router, &input, 1151, &output);
+    assert(!output.gimbal.vision_valid && fabsf(output.gimbal.yaw_target_memo - 85.0f) < 1e-4f);
 }
 
 int main(void)

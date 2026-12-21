@@ -117,19 +117,19 @@ int main(void)
     assert(fabsf(output.gimbal.vision_pitch_err_rad + 0.05f) < 1e-6f);
 
     input.vision_updated = false;
-    assert(CommandRouter_Route(&router, &input, 120, &output) == ROBOT_STATUS_OK);
+    assert(CommandRouter_Route(&router, &input, 200, &output) == ROBOT_STATUS_OK);
     assert(output.gimbal.vision_valid && output.gimbal.vision_frame == 1);
-    assert(CommandRouter_Route(&router, &input, 121, &output) == ROBOT_STATUS_OK);
+    assert(CommandRouter_Route(&router, &input, 201, &output) == ROBOT_STATUS_OK);
     assert(!output.gimbal.vision_valid);
 
     input.vision_updated = true;
     input.vision = last_target;
     input.vision.yaw_error_rad = NAN;
-    assert(CommandRouter_Route(&router, &input, 122, &output) == ROBOT_STATUS_OK);
+    assert(CommandRouter_Route(&router, &input, 202, &output) == ROBOT_STATUS_OK);
     assert(!output.gimbal.vision_valid);
     input.vision = last_target;
     input.remote_online = false;
-    assert(CommandRouter_Route(&router, &input, 123, &output) == ROBOT_STATUS_NOT_READY);
+    assert(CommandRouter_Route(&router, &input, 203, &output) == ROBOT_STATUS_NOT_READY);
     assert(!output.gimbal.enabled);
 
     uint8_t stream[33 + 18] = {'S','X'};

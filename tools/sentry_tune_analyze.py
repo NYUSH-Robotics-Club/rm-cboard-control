@@ -97,13 +97,17 @@ def swerve(path):
 
 
 def toe(forward, reverse, speed, radius, sign):
-    """Use matched steady straight-line windows with both yaw axes fixed."""
+    """Use matched steady straight-line windows with both yaw axes fixed.
+
+    Assumes Sentry FLU geometry: module A at rear (-R, 0), module B at front (+R, 0),
+    +X along A -> B, and d = (delta_A - delta_B) / 2 so omega_odd = -u * d / R.
+    """
     if speed <= 0 or radius <= 0:
         raise ValueError('speed magnitude and radius must be positive')
     if forward is None or reverse is None:
         raise ValueError('both runs require valid gyro samples')
     omega = math.radians(forward - reverse) / 2
-    d = math.asin(max(-1, min(1, radius * omega / speed)))
+    d = -math.asin(max(-1, min(1, radius * omega / speed)))
     trim = sign * max(-TURN/360, min(TURN/360, 0.7 * TICKS_PER_RAD * d))
     return dict(omega_odd_rad_s=omega, toe_rad=d, toe_deg=math.degrees(d),
                 delta_Z_A_ticks=-trim, delta_Z_B_ticks=trim)
@@ -152,7 +156,7 @@ def main(argv=None):
     drive.add_argument('--reverse', type=Path)
     drive.add_argument('--speed-mps', type=finite, help='Measured speed magnitude for toe estimation')
     drive.add_argument('--radius-m', type=finite, default=0.260215)
-    drive.add_argument('--steer-ccw-sign', type=int, choices=(-1, 1), default=1)
+    drive.add_argument('--steer-ccw-sign', type=int, choices=(-1, 1), default=-1)
     load = commands.add_parser('pitch-load', help='Fit hover voltage against encoder position')
     source = load.add_mutually_exclusive_group(required=True)
     source.add_argument('--points', type=point, nargs='+', metavar='ticks:voltage')

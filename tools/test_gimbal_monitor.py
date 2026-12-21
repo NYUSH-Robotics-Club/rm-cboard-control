@@ -60,6 +60,30 @@ class SnapshotTests(unittest.TestCase):
         with self.assertRaises(monitor.fw.Failure):
             monitor.decode_snapshot(data, 2, 105)
 
+    def test_v3_decodes_and_flattens_big_yaw(self):
+        v2_prefix = bytearray(packet()) + bytes(216 - monitor.SIZE)
+        big_yaw = monitor.AXIS.pack(5, 15, 98, 2, 0, 2400, 1800,
+                                    6715.0, 6715.0, 12.5, 15.0, 12.5, .004, 6715)
+        data = v2_prefix + bytearray(big_yaw)
+        # Dual yaw: aiming axis is Small Yaw ID 6, Big Yaw is ID 5.
+        struct.pack_into('<2I', data, 8, 3, 272)
+        struct.pack_into('<I', data, monitor.HEADER.size, 6)
+        sample = monitor.decode_snapshot(data, 2, 105)
+        self.assertEqual(sample['yaw']['motor_id'], 6)
+        self.assertEqual(sample['big_yaw']['motor_id'], 5)
+        self.assertEqual(sample['big_yaw']['command_raw'], 2400)
+        self.assertEqual(sample['big_yaw']['feedback_age_ms'], 7)
+        self.assertIsNone(sample['big_yaw']['current_target_raw'])
+        flat = monitor.flatten(sample)
+        self.assertEqual(flat['big_yaw_speed_actual_rpm'], 12.5)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            monitor.display(sample, 20, 0, Path('record.csv'))
+        self.assertIn('BIG_YAW ID5', out.getvalue())
+        bad = bytearray(data)
+        struct.pack_into('<f', bad, 216 + 28, float('nan'))
+        with self.assertRaises(monitor.fw.Failure):
+            monitor.decode_snapshot(bad, 2, 105)
+
     def test_signed_feedback_and_continuous_position(self):
         sample = monitor.decode_snapshot(packet(), 2, 105)
         self.assertEqual(sample['yaw']['current_actual_raw'], -1200)

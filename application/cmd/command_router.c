@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <string.h>
 
-#define VISION_CMD_TIMEOUT_MS (20U)
+#define VISION_CMD_TIMEOUT_MS (100U)
 #define JOYSTICK_DEADBAND (3)
 #define MAX_ROUTE_DT_S (0.050f)
 #define DEG_TO_RAD (0.01745329251994329577f)
@@ -261,6 +261,14 @@ static void route_gimbal(CommandRouter *router,
     } else if (command->vision_valid &&
                now_ms - command->vision_ts_ms > VISION_CMD_TIMEOUT_MS) {
         command->vision_valid = false;
+    }
+
+    /* 视觉接管期间若底盘处于小陀螺/退出制动，随当前世界航向重锚保持目标，
+     * 避免视觉丢帧退出时云台突然回甩到接管前的旧航向。 */
+    if (spin_hold && command->vision_valid &&
+        isfinite(input->sensor.yaw_total_angle)) {
+        router->spin_hold_yaw_deg = input->sensor.yaw_total_angle;
+        command->yaw_target_memo = router->spin_hold_yaw_deg;
     }
 
     router->previous_yaw_input = (float)yaw_raw;

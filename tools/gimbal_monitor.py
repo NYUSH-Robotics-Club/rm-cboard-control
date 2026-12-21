@@ -23,7 +23,8 @@ import firmware as fw
 
 MAGIC = 0x474D4F4E
 SIZE = 148
-SNAPSHOT_SIZES = {1: SIZE, 2: 216}  # v2 preserves both axes; extra yaw diagnostics go to RTT.
+BIG_YAW_OFFSET = 216
+SNAPSHOT_SIZES = {1: SIZE, 2: 216, 3: 272}  # v3 appends big_yaw after the v2 216-byte prefix.
 HEADER = struct.Struct('<9I')
 AXIS = struct.Struct('<4I3i6fI')
 AXIS_NAMES = ('motor_id', 'flags', 'feedback_ms', 'command_unit', 'command_status',
@@ -32,8 +33,19 @@ AXIS_NAMES = ('motor_id', 'flags', 'feedback_ms', 'command_unit', 'command_statu
               'speed_loop_actual_rpm', 'speed_loop_dt_s', 'encoder_raw')
 
 
+def _decode_axis(data, offset, live_tick):
+    axis = dict(zip(AXIS_NAMES, AXIS.unpack_from(data, offset)))
+    for value in axis.values():
+        if isinstance(value, float) and not math.isfinite(value):
+            raise fw.Failure('Non-finite monitor value; stopping instead of plotting corrupt data')
+    axis['feedback_age_ms'] = ((live_tick-axis['feedback_ms']) & 0xffffffff) if axis['flags'] & 2 else None
+    axis['current_target_raw'] = (axis['command_raw'] if axis['command_unit'] == 1
+                                  and axis['command_status'] == 0 else None)
+    return axis
+
+
 def decode_snapshot(data, sequence_after, live_tick):
-    """Return common v1/v2 axes, or None if a writer overlapped the read/uninitialized.
+    """Return v1/v2/v3 axes, or None if a writer overlapped the read/uninitialized.
 
     Ages use wrapping MCU milliseconds. Targets keep validity flags; voltage
     commands and failed requests never become a reported current target.
@@ -52,14 +64,9 @@ def decode_snapshot(data, sequence_after, live_tick):
                   callback_dt_ms=period, enabled=enabled, startup_ready=ready,
                   snapshot_age_ms=(live_tick-tick) & 0xffffffff)
     for index, name in enumerate(('yaw', 'pitch')):
-        axis = dict(zip(AXIS_NAMES, AXIS.unpack_from(data, HEADER.size+index*AXIS.size)))
-        for value in axis.values():
-            if isinstance(value, float) and not math.isfinite(value):
-                raise fw.Failure('Non-finite monitor value; stopping instead of plotting corrupt data')
-        axis['feedback_age_ms'] = ((live_tick-axis['feedback_ms']) & 0xffffffff) if axis['flags'] & 2 else None
-        axis['current_target_raw'] = (axis['command_raw'] if axis['command_unit'] == 1
-                                      and axis['command_status'] == 0 else None)
-        sample[name] = axis
+        sample[name] = _decode_axis(data, HEADER.size + index * AXIS.size, live_tick)
+    if version >= 3:
+        sample['big_yaw'] = _decode_axis(data, BIG_YAW_OFFSET, live_tick)
     return sample
 
 
@@ -173,8 +180,9 @@ def verify_image_readonly(client, expected, directory):
 
 
 def flatten(sample):
-    row = {k: v for k, v in sample.items() if k not in ('yaw', 'pitch')}
-    for name in ('yaw', 'pitch'):
+    axis_keys = tuple(k for k in ('yaw', 'pitch', 'big_yaw') if k in sample)
+    row = {k: v for k, v in sample.items() if k not in axis_keys}
+    for name in axis_keys:
         row.update({name+'_'+k: v for k, v in sample[name].items()})
     return row
 
@@ -187,7 +195,10 @@ def display(sample, rate, skipped, csv_path):
              '电流/电压均为协议原始刻度；位置为编码刻度（8192/圈）；速度为RPM。']
     if sample['snapshot_age_ms'] > 100 or sample.get('callback_idle_ms', 0) > 100:
         lines.append('*** 快照已过期：以下是历史值，控制回调可能停止 ***')
-    for name in ('yaw', 'pitch'):
+    axes = ['yaw', 'pitch']
+    if 'big_yaw' in sample and sample['big_yaw']['motor_id'] != sample['yaw']['motor_id']:
+        axes.append('big_yaw')
+    for name in axes:
         a = sample[name]
         if not a['flags'] & 1:
             lines.append(f'{name.upper()}: 未配置/未初始化')

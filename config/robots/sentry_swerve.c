@@ -16,9 +16,11 @@
 #define SENTRY_STEER_B_ZERO 6395.0f  /* 正前舵轮 (+R,0) 粗零点，待下地微调 */
 #define SENTRY_YAW_FORWARD 6715U
 #define SENTRY_SMALL_YAW_CENTER 4096U /* 占位，小yaw接线在线后手动标定中位与限位。 */
-#define SENTRY_PITCH_ZERO 5549.0f    /* 实测 IMU pitch=0.0° 水平编码 */
-#define SENTRY_PITCH_MIN 5495.0f     /* 实测下限 5449 + 2° 安全余量 */
-#define SENTRY_PITCH_MAX 6165.0f     /* 实测静止上限 6157 + 0.35° 余量，确保上电自动通过限位检查 */
+#define SENTRY_PITCH_ZERO 5549.0f     /* 实测 IMU pitch=0.0° 水平编码 */
+#define SENTRY_PITCH_MIN 5495.0f      /* 主动运动下限：实测下限 5449 + 2° 安全余量 */
+#define SENTRY_PITCH_MAX 6135.0f      /* 主动运动上限：实测硬限位 6157 - 1° 安全余量，防顶止挡 */
+#define SENTRY_PITCH_SAFE_MIN 5475.0f /* 启动/反馈安全下限：允许轻度回弹不误触发锁死 */
+#define SENTRY_PITCH_SAFE_MAX 6165.0f /* 启动/反馈安全上限：覆盖断电静止位 6150..6157，自动解锁 */
 
 #ifdef SENTRY_STAND_TUNE_YAW_ONLY
 #define SENTRY_PITCH_CTRL_MODE MOTOR_CONTROL_DISABLED
@@ -26,6 +28,14 @@
 #else
 #define SENTRY_PITCH_CTRL_MODE MOTOR_CONTROL_APPLICATION
 #define SENTRY_MAX_SCAN_DEG_S 120.0f
+#endif
+
+#ifdef SENTRY_STAND_TUNE_SMALL_YAW_ONLY
+#define SENTRY_DUAL_YAW_ENABLED true
+#define SENTRY_DUAL_YAW_FOLLOW_DISABLED true
+#else
+#define SENTRY_DUAL_YAW_ENABLED false
+#define SENTRY_DUAL_YAW_FOLLOW_DISABLED false
 #endif
 
 #define DJI_ADDRESS_MODE(bus, hw, ctrl_mode) \
@@ -51,7 +61,8 @@ static const ChassisFollowConfig s_chassis_follow = {
 };
 
 static const DualYawConfig s_dual_yaw = {
-    .enabled = false,
+    .enabled = SENTRY_DUAL_YAW_ENABLED,
+    .follow_disabled = SENTRY_DUAL_YAW_FOLLOW_DISABLED,
     .minor_center_ticks = SENTRY_SMALL_YAW_CENTER,
     .minor_half_range_deg = 80.0f,
     .minor_ccw_sign = 1,
@@ -70,7 +81,7 @@ static const NavBridgeConfig s_nav_bridge = {
 };
 
 /* CAD《一个烧饼.STEP》：两主动舵轮沿对角布置，纵横各偏 ±184 mm（回转半径 0.2602 m），
- * 轮半径 0.048 m，另有两只被动 Ø153 mm 全向支撑轮。以 B→A 为 +X，自转切向 A/B 为 ±2048 刻度。
+ * 轮半径 0.048 m，另有两只被动 Ø153 mm 全向支撑轮。以 A→B 为 +X（A 后 B 前），自转切向 A/B 为 ±2048 刻度。
  * Pitch 四连杆 75/36/70/30 mm，水平处约 1.195°/°。相机高于膛轴 40.5 mm，
  * 大 yaw 上的 Odin1 水平偏移 +113.6 mm。 */
 static const SwerveChassisConfig g_swerve_sentry = {
@@ -192,6 +203,7 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
         .motor_id = 7, .direction = 1, .role = MOTOR_ROLE_GIMBAL_PITCH,
         .limits.gm6020 = {
             .angle_min = SENTRY_PITCH_MIN, .angle_max = SENTRY_PITCH_MAX,
+            .safe_angle_min = SENTRY_PITCH_SAFE_MIN, .safe_angle_max = SENTRY_PITCH_SAFE_MAX,
             .initial_angle = SENTRY_PITCH_ZERO, .gravity_zero_angle = SENTRY_PITCH_ZERO
         },
         .feedforward = {.velocity_gain = 100.0f, .bias = 0.0f, .output_max = 4000.0f},

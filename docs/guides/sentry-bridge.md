@@ -82,7 +82,8 @@ validated localization.
 
 Hardware IDs are local to each motor family and bus. Slots are zero-based.
 All five GM6020 motors use voltage mode. The red LED count is the feedback
-ID minus 0x200, with one or two beeps for CAN1 or CAN2.
+ID minus 0x200; Sentry mutes the offline alarm buzzer globally
+(`mute_offline_alarm_buzzer = true`) while retaining the LED fault codes.
 
 | Bus | Motor | Logical ID | Model / hardware ID | Feedback | Command / slot |
 |---|---|---:|---|---|---|
@@ -100,17 +101,20 @@ ID minus 0x200, with one or two beeps for CAN1 or CAN2.
 ### Calibration
 
 **Phase 1 (default)** keeps Small Yaw at zero output. Big Yaw aims independently
-and supplies chassis heading. An unplugged Small Yaw still raises the offline
-alarm. Confirm steer zeros A/B 1084/6530, wheel directions, Big Yaw forward
-5736 and sign +1, and pitch zero 3412 and limits 2775–3981 on the bench.
+and supplies chassis heading. An unplugged Small Yaw still raises the LED offline
+alarm (buzzer muted). Refer to `config/robots/sentry_swerve.c` as the single
+source of truth for current calibrated steer zeros, Big Yaw forward zero/sign,
+Pitch safe/commanded limits, and load-compensation constants.
 
 **Phase 2** requires hand measurement of Small Yaw center, both travel limits
 and encoder direction with motor outputs disabled. The 4096 center and ±80°
 range are placeholders. Set a symmetric range inside both mechanical stops
 and verify both yaw signs before enabling `s_dual_yaw.enabled` in
-`config/robots/sentry_swerve.c` and rebuilding. Small Yaw now aims and Big Yaw
-follows outside the 3° deadband. Chassis heading includes both angles. The
-gimbal monitor tracks the aiming axis in both phases. Missing feedback or
+`config/robots/sentry_swerve.c` and rebuilding (or build with
+`-DSENTRY_STAND_TUNE_SMALL_YAW_ONLY` to commission Small Yaw with Big Yaw held
+at zero before enabling follow). Small Yaw now aims and Big Yaw follows outside
+the 3° deadband. Chassis heading includes both angles. The v3 gimbal monitor
+records aiming yaw, pitch, and Big Yaw simultaneously. Missing feedback or
 Small Yaw more than 10° past a soft limit stops all three axes. Recovery
 requires 100 ms of stable, safe feedback.
 

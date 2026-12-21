@@ -41,11 +41,12 @@ typedef struct {
 /* 云台相对底盘的安装标定；仅用于中档平移坐标换算，不是云台位置目标。 */
 typedef struct {
     uint16_t yaw_forward_ticks; /* GM6020单圈0..8191，云台指向底盘正前方。 */
-    int8_t yaw_ccw_sign;        /* +1：编码增大为俯视左转；-1：编码减小为左转。 */
+    int8_t yaw_ccw_sign;        /* 底盘相对云台逆时针角的编码符号：云台逆时针转时编码增大则取-1，减小则取+1。 */
 } ChassisFollowConfig;
 
 typedef struct {
     bool enabled;                /* 关闭时大 yaw 独立控制，小 yaw 保持零输出。 */
+    bool follow_disabled;        /* true 时小 yaw 单独调参，大 yaw 保持零输出而不启动跟随。 */
     uint16_t minor_center_ticks; /* 机械中位，0..8191。 */
     float minor_half_range_deg;  /* 中位两侧对称软限位，(0, 95] 度。 */
     int8_t minor_ccw_sign;       /* 俯视逆时针方向的编码增量符号。 */
@@ -204,8 +205,10 @@ typedef struct {
     union {
         // GM6020-specific parameters
         struct {
-            float angle_min;            // Minimum angle limit (encoder units)
-            float angle_max;            // Maximum angle limit (encoder units)
+            float angle_min;            // Minimum commanded angle limit (encoder units)
+            float angle_max;            // Maximum commanded angle limit (encoder units)
+            float safe_angle_min;       // Optional startup/feedback safety lower bound; 0 falls back to angle_min.
+            float safe_angle_max;       // Optional startup/feedback safety upper bound; 0 falls back to angle_max.
             float gravity_compensation; // Gravity compensation torque (for pitch axis)
             float initial_angle;        // 编码器刻度；pitch启动/重新对齐目标，负数则锁存当前位置。
             float gravity_zero_angle;   // 云台应用重力正弦项的零点，绝对编码刻度；默认0保留原生编码基准。

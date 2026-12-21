@@ -84,20 +84,37 @@ class TuneTests(unittest.TestCase):
         self.assertEqual(f['A']['steer_max_abs_rpm'], 3)
         self.assertEqual(f['B']['steer_max_abs_current_raw'], 20)
         self.assertEqual((f['gyro_z_mean_deg_s'], f['gyro_z_std_deg_s']), (3, 1))
-        angle = math.asin(.260215 * math.radians(1) / .25)
-        trim = .7 * angle * 8192 / math.tau
+        angle = -math.asin(.260215 * math.radians(1) / .25)
+        trim_neg = -1 * .7 * angle * 8192 / math.tau
         self.assertAlmostEqual(r['toe']['omega_odd_rad_s'], math.radians(1))
         self.assertAlmostEqual(r['toe']['toe_rad'], angle)
-        self.assertAlmostEqual(r['toe']['delta_Z_A_ticks'], -trim)
-        self.assertAlmostEqual(r['toe']['delta_Z_B_ticks'], trim)
-        self.assertAlmostEqual(tune.toe(3, 1, .25, .260215, -1)['delta_Z_A_ticks'], trim)
+        self.assertAlmostEqual(r['toe']['delta_Z_A_ticks'], -trim_neg)
+        self.assertAlmostEqual(r['toe']['delta_Z_B_ticks'], trim_neg)
+        self.assertAlmostEqual(tune.toe(3, 1, .25, .260215, 1)['delta_Z_A_ticks'], trim_neg)
         self.assertNotIn('toe', json.loads(self.run_cli('swerve', '--input', fwd)))
+
+    def test_toe_forward_model_reduces_yaw_rate_for_both_signs(self):
+        radius, speed, bias_deg_s = 0.260215, 0.25, 0.4
+        for sign in (-1, 1):
+            # Rear A (-R, 0) points CW (-0.01 rad), front B (+R, 0) points CCW (+0.01 rad).
+            # Forward +u produces CCW rotation omega_+ = u*(sin(dB) - sin(dA)) / (2*R) > 0.
+            delta_a, delta_b = -0.01, 0.01
+            omega_fwd = math.degrees(speed * (math.sin(delta_b) - math.sin(delta_a)) / (2 * radius)) + bias_deg_s
+            omega_rev = math.degrees(-speed * (math.sin(delta_b) - math.sin(delta_a)) / (2 * radius)) + bias_deg_s
+            res = tune.toe(omega_fwd, omega_rev, speed, radius, sign)
+            self.assertAlmostEqual(res['toe_rad'], (delta_a - delta_b) / 2, places=4)
+            # Increasing configured zero Z by dZ moves physical angle at zero by -sign * dZ / K.
+            new_a = delta_a + sign * res['delta_Z_A_ticks'] / tune.TICKS_PER_RAD
+            new_b = delta_b + sign * res['delta_Z_B_ticks'] / tune.TICKS_PER_RAD
+            omega_after = speed * (math.sin(new_b) - math.sin(new_a)) / (2 * radius)
+            omega_before = speed * (math.sin(delta_b) - math.sin(delta_a)) / (2 * radius)
+            self.assertAlmostEqual(abs(omega_after), 0.3 * abs(omega_before), places=4)
 
     def test_trim_cap_and_missing_gyro(self):
         r = tune.toe(-100, 100, .1, .26, 1)
-        self.assertEqual(r['toe_deg'], -90)
-        self.assertAlmostEqual(r['delta_Z_A_ticks'], 8192/360)
-        self.assertAlmostEqual(r['delta_Z_B_ticks'], -8192/360)
+        self.assertEqual(r['toe_deg'], 90)
+        self.assertAlmostEqual(r['delta_Z_A_ticks'], -8192/360)
+        self.assertAlmostEqual(r['delta_Z_B_ticks'], 8192/360)
         with self.assertRaises(ValueError):
             tune.toe(1, 2, 0, .26, 1)
         with self.assertRaises(ValueError):

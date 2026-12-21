@@ -93,7 +93,7 @@ int main(void)
     assert(robot->chassis_follow->yaw_ccw_sign == -1);
     assert(robot->total_motor_count == 10 && robot->gimbal_motor_count == 3);
     const DualYawConfig *dy = robot->dual_yaw;
-    assert(dy && !dy->enabled && dy->minor_center_ticks == 4096 && dy->minor_ccw_sign == 1);
+    assert(dy && !dy->enabled && !dy->follow_disabled && dy->minor_center_ticks == 4096 && dy->minor_ccw_sign == 1);
     assert(dy->minor_half_range_deg == 80 && dy->follow_deadband_deg == 3 &&
            dy->follow_kp_rpm_per_deg == .5f && dy->follow_max_rpm == 80);
     for (unsigned i = 0; i < 2; ++i) {
@@ -127,9 +127,11 @@ int main(void)
         }
         if (id == 5 || id == 6) assert(m->yaw_control && !m->yaw_control->speed_loop_only);
         if (id == 7) assert(m->pitch_control &&
+                            m->limits.gm6020.safe_angle_min <= m->limits.gm6020.angle_min &&
                             m->limits.gm6020.angle_min < m->limits.gm6020.initial_angle &&
                             m->limits.gm6020.initial_angle < m->limits.gm6020.angle_max &&
-                            m->limits.gm6020.angle_max < 8192.0f);
+                            m->limits.gm6020.angle_max <= m->limits.gm6020.safe_angle_max &&
+                            m->limits.gm6020.safe_angle_max < 8192.0f);
         if (id <= 2) assert(m->pid_inner.output_max == 0 && m->pid_outer.kp > 0);
         if (id == 3 || id == 4) assert(m->pid_outer.output_max == 108.3f && m->pid_inner.kp > 0);
     }
