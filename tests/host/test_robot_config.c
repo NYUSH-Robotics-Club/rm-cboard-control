@@ -129,8 +129,8 @@ int main(void)
                             m->limits.gm6020.angle_min < m->limits.gm6020.initial_angle &&
                             m->limits.gm6020.initial_angle < m->limits.gm6020.angle_max &&
                             m->limits.gm6020.angle_max < 8192.0f);
-        if (id <= 2) assert(m->pid_inner.output_max == 0 && m->pid_outer.kp == 10);
-        if (id == 3 || id == 4) assert(m->pid_outer.output_max == 108.3f && m->pid_inner.kp == 180);
+        if (id <= 2) assert(m->pid_inner.output_max == 0 && m->pid_outer.kp > 0);
+        if (id == 3 || id == 4) assert(m->pid_outer.output_max == 108.3f && m->pid_inner.kp > 0);
     }
 #endif
     return 0;

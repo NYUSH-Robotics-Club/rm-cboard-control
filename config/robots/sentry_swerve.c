@@ -122,7 +122,7 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
         .motor_id = 1, .direction = 1,
         .type = MOTOR_TYPE_M3508, .role = MOTOR_ROLE_CHASSIS_DRIVE,
         .limits.m3508.speed_limit = 3000.0f,
-        .pid_outer = {10.0f, 0.0f, 0.0f, 12000.0f, 3000.0f},
+        .pid_outer = {12.0f, 35.0f, 0.0f, 12000.0f, 4000.0f},
         .pid_inner = {0}
     },
     {
@@ -130,22 +130,22 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
         .motor_id = 2, .direction = 1,
         .type = MOTOR_TYPE_M3508, .role = MOTOR_ROLE_CHASSIS_DRIVE,
         .limits.m3508.speed_limit = 3000.0f,
-        .pid_outer = {10.0f, 0.0f, 0.0f, 12000.0f, 3000.0f},
+        .pid_outer = {12.0f, 35.0f, 0.0f, 12000.0f, 4000.0f},
         .pid_inner = {0}
     },
     {
         DJI_GM(CAN_CHANNEL_1, SENTRY_STEER_A_ID, GM6020_COMMAND_VOLTAGE),
         .motor_id = 3, .direction = 1, .role = MOTOR_ROLE_CHASSIS_STEER,
         .limits.gm6020 = {.angle_max = 8191.0f, .initial_angle = SENTRY_STEER_A_ZERO},
-        .pid_outer = {0.11f, 0.0016f, 0.0f, 108.3f, 86.7f},
-        .pid_inner = {180.0f, 30.0f, 0.0f, 10000.0f, 3000.0f}
+        .pid_outer = {0.18f, 0.0f, 0.0f, 108.3f, 0.0f},
+        .pid_inner = {220.0f, 380.0f, 0.0f, 12000.0f, 2200.0f}
     },
     {
         DJI_GM(CAN_CHANNEL_1, SENTRY_STEER_B_ID, GM6020_COMMAND_VOLTAGE),
         .motor_id = 4, .direction = 1, .role = MOTOR_ROLE_CHASSIS_STEER,
         .limits.gm6020 = {.angle_max = 8191.0f, .initial_angle = SENTRY_STEER_B_ZERO},
-        .pid_outer = {0.11f, 0.0016f, 0.0f, 108.3f, 86.7f},
-        .pid_inner = {180.0f, 30.0f, 0.0f, 10000.0f, 3000.0f}
+        .pid_outer = {0.18f, 0.0f, 0.0f, 108.3f, 0.0f},
+        .pid_inner = {220.0f, 380.0f, 0.0f, 12000.0f, 2200.0f}
     },
     {
         DJI_GM(CAN_CHANNEL_1, SENTRY_BIG_YAW_ID, GM6020_COMMAND_VOLTAGE),
