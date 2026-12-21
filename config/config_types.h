@@ -226,6 +226,7 @@ typedef struct {
         struct {
             GM6020CommandMode_e gm6020_mode;
             int16_t command_limit; /* Native counts; 0 uses the protocol maximum. */
+            bool invert_command;   /* True only when wire command polarity is opposite to encoder/RPM. */
         } dji;
         struct {
             float position_min;

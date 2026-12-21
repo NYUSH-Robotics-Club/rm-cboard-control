@@ -20,22 +20,32 @@
 #define SENTRY_PITCH_MIN 5495.0f     /* 实测下限 5449 + 2° 安全余量 */
 #define SENTRY_PITCH_MAX 6120.0f     /* 实测上限 6157 - 1.6° 安全余量 */
 
-#define DJI_ADDRESS(bus, hw) \
-    .vendor = MOTOR_VENDOR_DJI, .control_mode = MOTOR_CONTROL_APPLICATION, \
+#ifdef SENTRY_STAND_TUNE_YAW_ONLY
+#define SENTRY_PITCH_CTRL_MODE MOTOR_CONTROL_DISABLED
+#else
+#define SENTRY_PITCH_CTRL_MODE MOTOR_CONTROL_APPLICATION
+#endif
+
+#define DJI_ADDRESS_MODE(bus, hw, ctrl_mode) \
+    .vendor = MOTOR_VENDOR_DJI, .control_mode = (ctrl_mode), \
     .can_channel = (bus), .tx_slot = ((hw) - 1U) % 4U, \
     .tx_command_ttl_ms = 20U, .tx_abort_timeout_ms = 20U
+#define DJI_ADDRESS(bus, hw) DJI_ADDRESS_MODE(bus, hw, MOTOR_CONTROL_APPLICATION)
 #define DJI_M(bus, hw) \
     DJI_ADDRESS(bus, hw), .offline_alarm_id = (hw), .can_rx_id = 0x200U + (hw), \
     .can_tx_id = (hw) <= 4U ? 0x200U : 0x1FFU
-#define DJI_GM(bus, hw, mode) \
-    DJI_ADDRESS(bus, hw), .type = MOTOR_TYPE_GM6020, .can_rx_id = 0x204U + (hw), \
+#define DJI_GM_MODE(bus, hw, mode, ctrl_mode) \
+    DJI_ADDRESS_MODE(bus, hw, ctrl_mode), .type = MOTOR_TYPE_GM6020, .can_rx_id = 0x204U + (hw), \
     .offline_alarm_id = 4U + (hw), .protocol.dji.gm6020_mode = (mode), \
     .can_tx_id = (mode) == GM6020_COMMAND_VOLTAGE ? \
         ((hw) <= 4U ? 0x1FFU : 0x2FFU) : ((hw) <= 4U ? 0x1FEU : 0x2FEU)
+#define DJI_GM(bus, hw, mode) DJI_GM_MODE(bus, hw, mode, MOTOR_CONTROL_APPLICATION)
 
 static const ChassisFollowConfig s_chassis_follow = {
     .yaw_forward_ticks = SENTRY_YAW_FORWARD,
-    .yaw_ccw_sign = 1, /* 装车后复核车头零位和编码方向。 */
+    /* 沿用 origin/main 约定：yaw_relative_deg 为底盘相对云台逆时针角。
+     * 实测云台逆时针转时大yaw编码递增，故底盘相对角递减 -> yaw_ccw_sign = -1。 */
+    .yaw_ccw_sign = -1,
 };
 
 static const DualYawConfig s_dual_yaw = {
@@ -93,25 +103,25 @@ static const PitchControlConfig s_pitch_control = {
     .pitch_linkage_ratio = 1.195f, /* 四连杆在水平附近的局部传动比。 */
 };
 
-/* 哨兵保留原模式限速；旧70刻度按200Hz参考换算为度/秒，不代表已实测周期。 */
+/* 哨兵大Yaw串级控制参数：保留分段限速与阻尼，抑制急停过冲。 */
 static const YawControlConfig s_yaw_control = {
     .manual_rate_deg_s = 615.234375f,
     .manual_stick_gain = 1.0f,
-    .manual_speed_rpm = 300.0f,
-    .manual_stop_speed_rpm = 0.0f,
-    .vision_speed_rpm = 500.0f,
-    .speed_loop_only = false, /* 哨兵继续执行位置/速度串级。 */
-    .near_error_deg = 10.0f,
-    .near_speed_rpm = 10.0f,
-    .brake_speed_rpm = 10.0f,
-    .near_damping_gain = 0.35f,
-    /* 近端阻尼平滑与高速制动保持；不改变分段速度上限。 */
-    .near_damping_blend_deg = 0.0f,
-    .near_brake_release_rpm = 0.0f,
-    .near_brake_full_rpm = 0.0f,
-    .approach_error_deg = 30.0f,
-    .approach_speed_rpm = 30.0f,
-    .approach_damping_gain = 0.35f,
+    .manual_speed_rpm = 80.0f,
+    .manual_stop_speed_rpm = 2.0f,
+    .vision_speed_rpm = 100.0f,
+    .speed_loop_only = false, /* 执行位置/速度串级。 */
+    .near_error_deg = 8.0f,
+    .near_speed_rpm = 15.0f,
+    .brake_speed_rpm = 40.0f,
+    .near_damping_gain = 0.45f,
+    /* 近端阻尼平滑与高速制动保持。 */
+    .near_damping_blend_deg = 3.0f,
+    .near_brake_release_rpm = 6.0f,
+    .near_brake_full_rpm = 18.0f,
+    .approach_error_deg = 35.0f,
+    .approach_speed_rpm = 35.0f,
+    .approach_damping_gain = 0.50f,
     .far_damping_gain = 0.35f
 };
 
@@ -149,12 +159,15 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
     },
     {
         DJI_GM(CAN_CHANNEL_1, SENTRY_BIG_YAW_ID, GM6020_COMMAND_VOLTAGE),
-        /* yaw 使用原生编码闭环，车头零位与方向由 s_chassis_follow 标定。 */
+        /* 实测该大yaw电调指令极性与编码方向相反，通过 protocol.dji.invert_command 在适配层统一反转；
+         * 控制器内部与前馈保持原生正向约定，速度斜率实测约 120 counts/RPM，前馈取 95 counts/RPM (~80%)。 */
+        .protocol.dji.invert_command = true,
         .motor_id = 5, .direction = 1, .role = MOTOR_ROLE_GIMBAL_YAW,
         .limits.gm6020 = {.angle_max = 8191.0f, .initial_angle = -1.0f},
+        .feedforward = {.velocity_gain = 95.0f, .bias = 0.0f, .output_max = 6000.0f},
         .yaw_control = &s_yaw_control,
-        .pid_outer = {0.066f, 0.0f, 0.0f, 50.0f, 0.0f},
-        .pid_inner = {180.0f, 5.0f, 0.0f, 10000.0f, 2000.0f}
+        .pid_outer = {0.10f, 0.0f, 0.0f, 80.0f, 0.0f},
+        .pid_inner = {240.0f, 320.0f, 0.0f, 12000.0f, 4500.0f}
     },
     {
         DJI_GM(CAN_CHANNEL_2, SENTRY_SMALL_YAW_ID, GM6020_COMMAND_VOLTAGE),
@@ -165,7 +178,7 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
         .pid_inner = {180.0f, 5.0f, 0.0f, 10000.0f, 2000.0f}
     },
     {
-        DJI_GM(CAN_CHANNEL_2, SENTRY_PITCH_ID, GM6020_COMMAND_VOLTAGE),
+        DJI_GM_MODE(CAN_CHANNEL_2, SENTRY_PITCH_ID, GM6020_COMMAND_VOLTAGE, SENTRY_PITCH_CTRL_MODE),
         .motor_id = 7, .direction = 1, .role = MOTOR_ROLE_GIMBAL_PITCH,
         .limits.gm6020 = {
             .angle_min = SENTRY_PITCH_MIN, .angle_max = SENTRY_PITCH_MAX,

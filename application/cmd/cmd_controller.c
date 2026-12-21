@@ -75,12 +75,13 @@ static void update_yaw_heading(void) {
             !isfinite(snapshot.speed) || !yaw_snapshot(MOTOR_ROLE_GIMBAL_YAW_MINOR, &minor) ||
             !isfinite(minor.speed)) return;
         float offset = remainderf(minor.position - dy->minor_center_ticks, 8192.0f);
-        s_input.yaw_relative_deg = normalize_angle_180(s_input.yaw_relative_deg +
+        /* yaw_relative_deg 为底盘相对云台的逆时针角；小 yaw 逆时针转时底盘相对角减小。 */
+        s_input.yaw_relative_deg = normalize_angle_180(s_input.yaw_relative_deg -
             offset * (360.0f / 8192.0f) * dy->minor_ccw_sign);
         /* 合成航向的有效期取决于较旧的反馈，毫秒计数可回绕。 */
         if ((int32_t)(minor.feedback_timestamp_ms - snapshot.feedback_timestamp_ms) < 0)
             s_input.yaw_feedback_ms = minor.feedback_timestamp_ms;
-        s_input.yaw_speed_rpm = snapshot.speed * follow->yaw_ccw_sign + minor.speed * dy->minor_ccw_sign;
+        s_input.yaw_speed_rpm = snapshot.speed * follow->yaw_ccw_sign - minor.speed * dy->minor_ccw_sign;
         s_input.yaw_speed_ccw_sign = 1;
     }
     s_input.yaw_heading_valid = true;

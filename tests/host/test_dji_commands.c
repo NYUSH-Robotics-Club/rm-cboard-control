@@ -311,6 +311,26 @@ static void test_sentry_groups(void)
         assert(frames[i].id == (i % 2 ? 0x1FF : 0x200));
         assert(!memcmp(frames[i].data, expected[i], 8));
     }
+    /* Verify DJI adapter honors invert_command only on motors that opt in (sentry Big Yaw ID 5). */
+    assert(CAN_Manager_Init(&can1_manager, CAN_CHANNEL_1, &handles[0], robot, &registries[0]) == HAL_OK);
+    const MotorAdapterOps *adapter = DjiMotorAdapter_Get();
+    for (uint8_t i = 0; i < robot->total_motor_count; ++i) {
+        const MotorConfig_t *c = &robot->motor_configs[i];
+        contexts[c->motor_id] = (MotorContext_t){.initialized = true, .config = c, .type = c->type};
+    }
+    count = 0;
+    assert(adapter->command_current(3, 1234) == ROBOT_STATUS_OK);
+    assert(adapter->command_current(5, 1234) == ROBOT_STATUS_OK);
+    adapter->flush();
+    assert(count == 1 && frames[0].bus == BSP_CAN_CHANNEL_1 && frames[0].id == 0x1FF);
+    const uint8_t inv_expected[8] = {0x04, 0xD2, 0, 0, 0xFB, 0x2E, 0, 0};
+    assert(memcmp(frames[0].data, inv_expected, 8) == 0);
+    /* INT16_MIN inversion must clamp safely to +limit without signed overflow. */
+    count = 0;
+    assert(adapter->command_current(5, -32768) == ROBOT_STATUS_OK);
+    adapter->flush();
+    const uint8_t clamp_expected[8] = {0x04, 0xD2, 0, 0, 0x61, 0xA8, 0, 0};
+    assert(count == 1 && memcmp(frames[0].data, clamp_expected, 8) == 0);
 }
 
 int main(void)

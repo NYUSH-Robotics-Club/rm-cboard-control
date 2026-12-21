@@ -815,6 +815,15 @@ static void test_dual_yaw(void) {
  dy.follow_max_rpm = INFINITY;
  sentry_step(cmd, true);
  assert_gimbal_stopped();
+ /* Pitch DISABLED isolates yaw cleanly even when pitch rests outside its soft limits. */
+ dy.enabled = false;
+ MotorConfig_t disabled_pitch = *motors[7].config;
+ disabled_pitch.control_mode = MOTOR_CONTROL_DISABLED;
+ motors[7].config = &disabled_pitch;
+ motors[7].angle_raw = 6155; /* Above SENTRY_PITCH_MAX (6120). */
+ cmd = (GimbalCmd){.enabled = true, .yaw_rate = .5f};
+ for (unsigned i = 0; i < 32; ++i) sentry_step(cmd, false);
+ assert(g_gimbal_monitor.startup_ready && outputs[5] > 0 && outputs[7] == 0);
  puts("dual yaw: PASS (standalone, wrap, follow, limits, spin, recovery)");
 }
 

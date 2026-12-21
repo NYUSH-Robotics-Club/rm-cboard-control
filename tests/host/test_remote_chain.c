@@ -481,20 +481,20 @@ int main(void)
     yaw_snapshot.position = (robot.chassis_follow->yaw_forward_ticks + 2048U) % 8192U;
     yaw_snapshot.feedback_timestamp_ms = now_ms;
     CmdController_Task(now_ms); MsgCenter_Dispatch();
-    assert(chassis.enabled && !chassis.spin_mode && fabsf(chassis.vy + .5f) < 1e-5f);
+    assert(chassis.enabled && !chassis.spin_mode && fabsf(chassis.vy - .5f) < 1e-5f);
     assert(gimbal.yaw_speed_cap_rpm == 10 && !shooter.friction_enabled && !shooter.feed_enabled);
-    /* Big yaw +90°, minor yaw -45° across zero. Only Phase 2 needs both. */
+    /* Big yaw +90° CCW, minor yaw -45° CW across zero => total +45° CCW (+X,+Y). */
     DualYawConfig dy = *robot.dual_yaw;
     robot.dual_yaw = &dy;
     dy.minor_center_ticks = 64;
     minor_snapshot = yaw_snapshot;
     minor_snapshot.position = 8192 + 64 - 1024;
     CmdController_Task(now_ms); MsgCenter_Dispatch();
-    assert(chassis.enabled && fabsf(chassis.vy + .5f) < 1e-5f);
+    assert(chassis.enabled && fabsf(chassis.vy - .5f) < 1e-5f);
     dy.enabled = true;
     CmdController_Task(now_ms); MsgCenter_Dispatch();
     assert(chassis.enabled && fabsf(chassis.vx - .353553f) < 1e-5f &&
-           fabsf(chassis.vy + .353553f) < 1e-5f);
+           fabsf(chassis.vy - .353553f) < 1e-5f);
     minor_snapshot.feedback_timestamp_ms = now_ms - 21U;
     CmdController_Task(now_ms); MsgCenter_Dispatch();
     assert(!chassis.enabled);

@@ -32,9 +32,13 @@ static RobotStatus dji_command_current(uint8_t motor_id, int16_t current)
     }
     const int16_t limit = DjiMotor_CommandLimit(context->config);
     if (limit == 0) return ROBOT_STATUS_INVALID_ARGUMENT;
-    if (current > limit) current = limit;
-    if (current < -limit) current = (int16_t)-limit;
-    MotorDriver_SendCurrent(motor_id, current);
+    int32_t wire = current;
+    if (context->config && context->config->protocol.dji.invert_command) {
+        wire = -wire;
+    }
+    if (wire > limit) wire = limit;
+    if (wire < -limit) wire = -limit;
+    MotorDriver_SendCurrent(motor_id, (int16_t)wire);
     return ROBOT_STATUS_OK;
 }
 
