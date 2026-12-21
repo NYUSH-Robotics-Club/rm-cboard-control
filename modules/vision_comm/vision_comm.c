@@ -7,6 +7,7 @@
 
 #include "vision_comm.h"
 #include "vision_config.h"
+#include "vision_messages.h"
 #include "seasky_protocol.h"
 #include "message_center.h"
 #include "gyro_data.h"
@@ -25,6 +26,7 @@ static SentryBridgeTelemetry sentry_telemetry;
 static const NavBridgeConfig *s_nav;
 static volatile bool s_sentry_rx_seen;
 static bool s_st_next;
+static uint32_t s_sp_sequence;
 
 static Vision_Recv_s recv_data;
 static Vision_Send_s send_data;
@@ -54,18 +56,101 @@ static float pitch_ema = 0.0f;
 static float yaw_ema = 0.0f;
 static bool ema_initialized = false;
 
+static float sp_axis_sign(int8_t configured)
+{
+    return configured == -1 ? -1.0f : 1.0f;
+}
+
+static void publish_sp_vision_target(const SentrySpVisionCommand *sp)
+{
+    float yaw_sign = sp_axis_sign(s_nav->sp_yaw_sign);
+    float pitch_sign = sp_axis_sign(s_nav->sp_pitch_sign);
+    uint8_t fire_mode = VISION_FIRE_NONE;
+    uint8_t target_state = VISION_TARGET_NONE;
+    if (sp->mode == 1U) {
+        fire_mode = VISION_AIM_ONLY;
+        target_state = VISION_TARGET_CONVERGING;
+    } else if (sp->mode == 2U) {
+        fire_mode = VISION_FIRE_AUTO;
+        target_state = VISION_TARGET_READY;
+    }
+    VisionTargetMessage target = {
+        .schema_version = VISION_TARGET_SCHEMA_VERSION,
+        .field_flags = VISION_FIELD_ABSOLUTE_WORLD | VISION_FIELD_VELOCITY |
+                       VISION_FIELD_SOURCE_TIMESTAMP,
+        .sequence = ++s_sp_sequence,
+        .source_timestamp_ms = BspTime_NowMs(),
+        .yaw_error_rad = sp->yaw_rad * yaw_sign,
+        .pitch_error_rad = sp->pitch_rad * pitch_sign,
+        .distance_m = 0.0f,
+        .target_yaw_rate_rad_s = sp->yaw_vel_rad_s * yaw_sign,
+        .target_pitch_rate_rad_s = sp->pitch_vel_rad_s * pitch_sign,
+        .confidence = 1.0f,
+        .target_id = 0U,
+        .fire_mode = fire_mode,
+        .target_state = target_state,
+        .valid = sp->mode == 1U || sp->mode == 2U
+    };
+    (void)MsgCenter_Publish(TOPIC_VISION_TARGET, &target, sizeof(target));
+}
+
+static void send_sp_gimbal_telemetry(const SensorData *sensor_data)
+{
+    /* CDC retains the buffer until transfer completion. */
+    static uint8_t frames[2][SENTRY_BRIDGE_SP_TX_SIZE];
+    static unsigned next;
+    if (!s_nav || !s_nav->enable_sp_vision || !sensor_data) return;
+
+    const float deg_to_rad = 0.017453292519943295f;
+    float yaw_sign = sp_axis_sign(s_nav->sp_yaw_sign);
+    float pitch_sign = sp_axis_sign(s_nav->sp_pitch_sign);
+    float roll_sign = sp_axis_sign(s_nav->sp_roll_sign);
+
+    float yaw_rad = remainderf(sensor_data->yaw, 360.0f) * deg_to_rad * yaw_sign;
+    float pitch_rad = sensor_data->pitch * deg_to_rad * pitch_sign;
+    float roll_rad = sensor_data->roll * deg_to_rad * roll_sign;
+    if (!isfinite(yaw_rad) || !isfinite(pitch_rad) || !isfinite(roll_rad)) return;
+
+    float gz = sensor_data->imu_valid ? sensor_data->g_gz_cal : sensor_data->g_gz;
+    float gx = sensor_data->imu_valid ? sensor_data->g_gx_cal : sensor_data->g_gx;
+    if (!isfinite(gz)) gz = 0.0f;
+    if (!isfinite(gx)) gx = 0.0f;
+
+    float bullet_speed = (isfinite(s_nav->sp_bullet_speed_mps) &&
+                          s_nav->sp_bullet_speed_mps > 0.0f)
+                             ? s_nav->sp_bullet_speed_mps
+                             : 25.0f;
+
+    SentrySpGimbalTelemetry sp = {
+        .mode = 1U, /* AUTO_AIM */
+        .yaw_rad = yaw_rad,
+        .yaw_vel_rad_s = gz * yaw_sign,
+        .pitch_rad = pitch_rad,
+        .pitch_vel_rad_s = gx * pitch_sign,
+        .bullet_speed_mps = bullet_speed,
+        .bullet_count = 0U
+    };
+    SentryBridge_YprToQuaternion(yaw_rad, pitch_rad, roll_rad, sp.q);
+
+    size_t built = SentryBridge_BuildSp(&sp, frames[next], sizeof(frames[next]));
+    if (built == SENTRY_BRIDGE_SP_TX_SIZE && BspUsb_Write(frames[next], (uint16_t)built)) {
+        next ^= 1U;
+    }
+}
+
 /**
  * @brief USB CDC receive callback function (called from CDC_Receive_FS)
  */
 void VisionComm_RxCallback(uint8_t *buf, uint32_t len)
 {
     if (!buf) return;
-    /* CDC may split or concatenate frames. Validate the fixed Seasky payload
-     * length before calling its decoder, which trusts the length field. */
+    /* CDC may split or concatenate frames. Validate the fixed Seasky/SX/SP payload
+     * length before calling decoders so malformed headers resync cleanly. */
     while (len--) {
         s_stream[s_used++] = *buf++;
         while (s_used) {
             bool accepted = false;
+            unsigned frame_len = 1U;
             if (s_stream[0] == PROTOCOL_CMD_ID &&
                 (s_used < 2 || s_stream[1] == 10U) && (s_used < 3 || s_stream[2] == 0)) {
                 if (s_used < VISION_RECV_SIZE) break;
@@ -77,20 +162,33 @@ void VisionComm_RxCallback(uint8_t *buf, uint32_t len)
                     recv_data.updated = 1U;
                     (void)MsgCenter_Publish(TOPIC_VISION_DATA, &recv_data, sizeof(recv_data));
                     accepted = true;
+                    frame_len = VISION_RECV_SIZE;
                 }
-            } else if (s_nav && s_stream[0] == 'S' && (s_used < 2 || s_stream[1] == 'X')) {
-                if (s_used < SENTRY_BRIDGE_SX_SIZE) break;
-                SentryBridgeCommand parsed;
-                if (SentryBridge_ParseSx(s_stream, s_used, &parsed, BspTime_NowMs())) {
-                    BspCriticalState key = BspCritical_Enter();
-                    sentry_command = parsed;
-                    s_sentry_rx_seen = true;
-                    BspCritical_Exit(key);
-                    accepted = true;
+            } else if (s_nav && s_stream[0] == 'S') {
+                if (s_used < 2U) break;
+                if (s_stream[1] == 'X') {
+                    if (s_used < SENTRY_BRIDGE_SX_SIZE) break;
+                    SentryBridgeCommand parsed;
+                    if (SentryBridge_ParseSx(s_stream, SENTRY_BRIDGE_SX_SIZE,
+                                             &parsed, BspTime_NowMs())) {
+                        BspCriticalState key = BspCritical_Enter();
+                        sentry_command = parsed;
+                        s_sentry_rx_seen = true;
+                        BspCritical_Exit(key);
+                        accepted = true;
+                        frame_len = SENTRY_BRIDGE_SX_SIZE;
+                    }
+                } else if (s_nav->enable_sp_vision && s_stream[1] == 'P') {
+                    if (s_used < SENTRY_BRIDGE_SP_RX_SIZE) break;
+                    SentrySpVisionCommand sp;
+                    if (SentryBridge_ParseSp(s_stream, SENTRY_BRIDGE_SP_RX_SIZE, &sp)) {
+                        publish_sp_vision_target(&sp);
+                        accepted = true;
+                        frame_len = SENTRY_BRIDGE_SP_RX_SIZE;
+                    }
                 }
             }
-            unsigned consumed = accepted ? (s_stream[0] == 'S' ?
-                SENTRY_BRIDGE_SX_SIZE : VISION_RECV_SIZE) : 1U;
+            unsigned consumed = accepted ? frame_len : 1U;
             s_used -= consumed;
             memmove(s_stream, s_stream + consumed, s_used);
         }
@@ -122,6 +220,7 @@ static void on_imu_update(const MsgEvent *ev, void *user_data)
             /* One CDC transfer per slot. Keep full vision rate until valid SX. */
             bool share = s_nav && s_nav->send_st_telemetry && s_sentry_rx_seen;
             if (share && s_st_next) VisionComm_SendSentryTelemetry();
+            else if (s_nav && s_nav->enable_sp_vision) send_sp_gimbal_telemetry(sensor_data);
             else VisionComm_Send();
             s_st_next = share && !s_st_next;
 
@@ -146,6 +245,7 @@ Vision_Recv_s *VisionComm_Init(void)
     s_used = 0;
     s_st_next = false;
     s_sentry_rx_seen = false;
+    s_sp_sequence = 0U;
     last_send_time = 0;
     BspCritical_Exit(key);
 

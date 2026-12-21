@@ -26,7 +26,10 @@ typedef enum {
     VISION_FIELD_DISTANCE = (1U << 0),
     VISION_FIELD_VELOCITY = (1U << 1),
     VISION_FIELD_CONFIDENCE = (1U << 2),
-    VISION_FIELD_SOURCE_TIMESTAMP = (1U << 3)
+    VISION_FIELD_SOURCE_TIMESTAMP = (1U << 3),
+    /* Set when yaw_error_rad/pitch_error_rad hold absolute world-frame target angles
+     * aligned with SensorData.yaw/pitch (CCW/UP rad) rather than relative increments. */
+    VISION_FIELD_ABSOLUTE_WORLD = (1U << 4)
 } VisionFieldFlags;
 
 /*

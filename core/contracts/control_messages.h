@@ -52,8 +52,11 @@ typedef struct {
     float yaw_rate_memo;
     float yaw_target_memo;
     bool vision_valid;
+    bool vision_absolute_world;
     float vision_yaw_err_rad;
     float vision_pitch_err_rad;
+    float vision_yaw_vel_rad_s;
+    float vision_pitch_vel_rad_s;
     uint32_t vision_ts_ms;
     uint32_t vision_frame; /* 路由收到新视觉消息时递增；同毫秒多帧也可区分。 */
     GimbalCommandTrace trace; /* 零初始化表示启动等非遥控路由来源，没有伪造输入。 */

@@ -7,7 +7,30 @@
 
 #define SENTRY_BRIDGE_SX_SIZE 33U
 #define SENTRY_BRIDGE_ST_SIZE 39U
+#define SENTRY_BRIDGE_SP_RX_SIZE 29U
+#define SENTRY_BRIDGE_SP_TX_SIZE 43U
 #define SENTRY_BRIDGE_CMD_TIMEOUT_MS 250U
+
+typedef struct {
+    uint8_t mode; /* 0: no control, 1: aim only, 2: aim + fire request */
+    float yaw_rad;
+    float yaw_vel_rad_s;
+    float yaw_acc_rad_s2;
+    float pitch_rad;
+    float pitch_vel_rad_s;
+    float pitch_acc_rad_s2;
+} SentrySpVisionCommand;
+
+typedef struct {
+    uint8_t mode; /* 0: idle, 1: auto_aim, 2: small_buff, 3: big_buff */
+    float q[4];   /* [w, x, y, z] matching nyush-rm-vision protocol_ypr convention */
+    float yaw_rad;
+    float yaw_vel_rad_s;
+    float pitch_rad;
+    float pitch_vel_rad_s;
+    float bullet_speed_mps;
+    uint16_t bullet_count;
+} SentrySpGimbalTelemetry;
 
 typedef struct {
     float vx;
@@ -44,5 +67,11 @@ bool SentryBridge_ParseSx(const uint8_t *frame, size_t length,
                            SentryBridgeCommand *command, uint32_t now_ms);
 size_t SentryBridge_BuildSt(const SentryBridgeTelemetry *telemetry,
                             uint8_t *frame, size_t capacity);
+bool SentryBridge_ParseSp(const uint8_t *frame, size_t length,
+                          SentrySpVisionCommand *command);
+size_t SentryBridge_BuildSp(const SentrySpGimbalTelemetry *telemetry,
+                            uint8_t *frame, size_t capacity);
+void SentryBridge_YprToQuaternion(float yaw_rad, float pitch_rad, float roll_rad,
+                                  float q_out[4]);
 
 #endif

@@ -298,6 +298,11 @@ typedef struct {
     bool allow_bt_scan;
     bool send_st_telemetry;
     float max_scan_yaw_rate_deg_s;
+    bool enable_sp_vision;     /* true: 接收 29B SP 绝对角视觉帧并回传 43B SP 四元数帧。 */
+    int8_t sp_yaw_sign;        /* SP 线协议 yaw 相对 IMU 逆时针 yaw 的符号（-1 兼容 sentry.yaml）。 */
+    int8_t sp_pitch_sign;      /* SP 线协议 pitch 相对 IMU 抬头 pitch 的符号（+1 兼容 sentry.yaml）。 */
+    int8_t sp_roll_sign;       /* SP 线协议 roll 相对 IMU roll 的符号。 */
+    float sp_bullet_speed_mps; /* 裁判系统接入前的名义弹速（m/s）。 */
 } NavBridgeConfig;
 
 /**

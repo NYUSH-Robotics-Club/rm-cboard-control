@@ -4,7 +4,8 @@ Only `sentry_swerve` enables the bridge. `infantry_standard` ignores SX, require
 RC and keeps Seasky at a nominal 100 Hz.
 
 Only the bridge opens the physical serial
-port. Connect a Seasky client to `/tmp/nyush-rm-sentry-vision` and a navigation
+port. Connect an SP (`nyush-rm-vision`) or legacy Seasky client to
+`/tmp/nyush-rm-sentry-vision` and a navigation
 sender to `/tmp/nyush-rm-sentry-radar`. The radar PTY accepts legacy 19-byte
 A5 5A velocity and 16-byte A3 control frames. The interactive radar tool
 sends velocity frames. A separate sender must supply the autonomy flags.
@@ -17,12 +18,14 @@ python3 scripts/sentry_bridge.py --port /dev/ttyACM0
 python3 scripts/sentry_radar_tool.py --port /tmp/nyush-rm-sentry-radar
 ```
 
-The firmware accepts [18-byte Seasky targets](../protocols/seasky-vision.md)
-and SX commands on the same stream. The firmware does not decode SP vision
-frames. The IMU callback attempts one transfer every 10 ms. Until the first
-valid SX it sends only 22-byte Seasky gyro frames. Thereafter it alternates
-Seasky and ST at nominally 50 Hz each until reset, even after SX control expires.
-USB busy and control timing can reduce delivered rates.
+When `enable_sp_vision` is true (`sentry_swerve` default), the firmware accepts
+29-byte SP `VisionToGimbal` frames (`mode` 0/1/2, world-frame `yaw/pitch` rad
+and `vel/acc` feedforward, CRC16-X25), legacy [18-byte Seasky targets](../protocols/seasky-vision.md),
+and 33-byte SX commands on the same stream. The IMU callback attempts one transfer
+every 10 ms: until the first valid SX it sends 43-byte SP `GimbalToVision`
+quaternion/attitude frames at nominally 100 Hz, and thereafter alternates SP and
+ST at nominally 50 Hz each until reset. `infantry_standard` leaves SP disabled
+and stays on legacy Seasky. USB busy and control timing can reduce delivered rates.
 
 ## Commands
 

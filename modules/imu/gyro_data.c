@@ -349,6 +349,19 @@ void gyro_data_update(SensorData *sensor_data)
     // 兼容旧代码
     sensor_data->absolute_angle = sensor_data->yaw_total_angle;
 
+    // 供 SP 四元数视觉协议和世界系自瞄使用
+    for (unsigned i = 0U; i < 4U; ++i) {
+        sensor_data->q[i] = QEKF_INS.q[i];
+    }
+    sensor_data->g_gx_cal = gyro_calibrated[0];
+    sensor_data->g_gy_cal = gyro_calibrated[1];
+    sensor_data->g_gz_cal = gyro_calibrated[2];
+    sensor_data->imu_timestamp_ms = current_tick;
+    sensor_data->imu_valid = (uint8_t)(isfinite(sensor_data->yaw) &&
+                                       isfinite(sensor_data->pitch) &&
+                                       isfinite(sensor_data->roll) &&
+                                       isfinite(sensor_data->g_gz_cal));
+
     // === Log IMU data via logger (10Hz rate limited in main.c) ===
     // Format: IMU,timestamp_ms,gimbal_yaw,gimbal_pitch,gimbal_roll,gimbal_yaw_total,
     //         yaw_round_count,g_gx,g_gy,g_gz,chassis_yaw,chassis_pitch,chassis_roll,

@@ -250,17 +250,34 @@ static void route_gimbal(CommandRouter *router,
             isfinite(input->vision.pitch_error_rad) &&
             (input->vision.target_state == VISION_TARGET_CONVERGING ||
              input->vision.target_state == VISION_TARGET_READY)) {
+            bool has_vel = (input->vision.field_flags & VISION_FIELD_VELOCITY) != 0U;
+            float yv = (has_vel && isfinite(input->vision.target_yaw_rate_rad_s))
+                           ? input->vision.target_yaw_rate_rad_s
+                           : 0.0f;
+            float pv = (has_vel && isfinite(input->vision.target_pitch_rate_rad_s))
+                           ? input->vision.target_pitch_rate_rad_s
+                           : 0.0f;
             command->vision_valid = true;
+            command->vision_absolute_world =
+                (input->vision.field_flags & VISION_FIELD_ABSOLUTE_WORLD) != 0U;
             command->vision_yaw_err_rad = input->vision.yaw_error_rad;
             command->vision_pitch_err_rad = input->vision.pitch_error_rad;
+            command->vision_yaw_vel_rad_s = yv;
+            command->vision_pitch_vel_rad_s = pv;
         } else {
             command->vision_valid = false;
+            command->vision_absolute_world = false;
             command->vision_yaw_err_rad = 0.0f;
             command->vision_pitch_err_rad = 0.0f;
+            command->vision_yaw_vel_rad_s = 0.0f;
+            command->vision_pitch_vel_rad_s = 0.0f;
         }
     } else if (command->vision_valid &&
                now_ms - command->vision_ts_ms > VISION_CMD_TIMEOUT_MS) {
         command->vision_valid = false;
+        command->vision_absolute_world = false;
+        command->vision_yaw_vel_rad_s = 0.0f;
+        command->vision_pitch_vel_rad_s = 0.0f;
     }
 
     /* 视觉接管期间若底盘处于小陀螺/退出制动，随当前世界航向重锚保持目标，

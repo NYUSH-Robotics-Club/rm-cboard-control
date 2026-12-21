@@ -77,7 +77,14 @@ static const NavBridgeConfig s_nav_bridge = {
     .allow_reloc_scan = true,
     .allow_bt_scan = true,
     .send_st_telemetry = true,
-    .max_scan_yaw_rate_deg_s = SENTRY_MAX_SCAN_DEG_S
+    .max_scan_yaw_rate_deg_s = SENTRY_MAX_SCAN_DEG_S,
+    /* SP 协议默认符号与 nyush-rm-vision/configs/sentry.yaml（rx/tx_yaw=-1, rx/tx_pitch=-1）对齐：
+     * 线协议 +yaw 为顺时针（相对 BMI088 逆时针取 -1），+pitch 为抬头（与 BMI088 抬头取 +1）。 */
+    .enable_sp_vision = true,
+    .sp_yaw_sign = -1,
+    .sp_pitch_sign = 1,
+    .sp_roll_sign = 1,
+    .sp_bullet_speed_mps = 25.0f
 };
 
 /* CAD《一个烧饼.STEP》：两主动舵轮沿对角布置，纵横各偏 ±184 mm（回转半径 0.2602 m），

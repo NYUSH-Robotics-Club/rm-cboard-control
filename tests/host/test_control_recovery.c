@@ -870,7 +870,45 @@ static void test_dual_yaw(void) {
  assert(motors[5].pid_inner.iout == sat_iout);
  motors[5].config = MotorService_GetConfig(5);
 
+ /* World-frame absolute SP vision target + velocity feedforward on yaw (single & dual) and pitch. */
+ dy.enabled = true;
+ dy.follow_disabled = false;
+ dy.minor_ccw_sign = 1;
+ dy.minor_center_ticks = 4096;
+ dy.follow_max_rpm = 80.0f;
+ minor->angle_raw = 4096;
+ big->angle_raw = 6715;
+ motors[7].angle_raw = 5549;
+ motors[7].config = MotorService_GetConfig(7);
+ SensorData sp_imu = {.yaw_total_angle = 170.0f, .pitch = 2.0f, .g_gz = 0.0f, .imu_valid = 1U};
+ MsgCenter_Publish(TOPIC_IMU_UPDATE, &sp_imu, sizeof(sp_imu));
+ MsgCenter_Dispatch();
+ sentry_step((GimbalCmd){0}, false);
+ /* Target at -170 deg (+20 deg CCW across +-180 wrap) + 2.0 rad/s (~19.1 RPM) velocity FF;
+  * pitch world target +12 deg (err +10 deg from current 2 deg) / 1.195 linkage ratio. */
+ GimbalCmd sp_cmd = {
+     .enabled = true,
+     .vision_valid = true,
+     .vision_absolute_world = true,
+     .vision_yaw_err_rad = -170.0f * (float)M_PI / 180.0f,
+     .vision_pitch_err_rad = 12.0f * (float)M_PI / 180.0f,
+     .vision_yaw_vel_rad_s = 2.0f,
+     .vision_pitch_vel_rad_s = 0.5f,
+     .vision_frame = 99U
+ };
+ for (unsigned i = 0; i < 32; ++i) sentry_step(sp_cmd, true);
+ float expected_yaw_tgt = 4096.0f + 20.0f * (8192.0f / 360.0f);
+ float expected_pitch_tgt = 5549.0f + 10.0f * (8192.0f / 360.0f) / 1.195f;
+ assert(fabsf(minor->angle_target - expected_yaw_tgt) < 0.05f);
+ assert(fabsf(motors[7].angle_target - expected_pitch_tgt) < 0.05f);
+ assert(minor->pid_inner.target > 19.0f); /* Velocity FF lifts tracking speed cleanly. */
+ /* Moving Big Yaw while world IMU stays at 170 deg must NOT shift world-anchored minor target. */
+ big->angle_raw = 6815;
+ sentry_step(sp_cmd, true);
+ assert(fabsf(minor->angle_target - expected_yaw_tgt) < 0.05f);
+
  /* Pitch DISABLED isolates yaw cleanly even when pitch rests outside safe_angle_max. */
+ dy.enabled = false;
  MotorConfig_t disabled_pitch = *motors[7].config;
  disabled_pitch.control_mode = MOTOR_CONTROL_DISABLED;
  motors[7].config = &disabled_pitch;

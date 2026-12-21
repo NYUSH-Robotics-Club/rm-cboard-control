@@ -484,6 +484,11 @@ int16_t GimbalController_PitchControl(uint8_t id, float rate_normalized,
   /* 单一实际速度阻尼：静止不削弱位置环出力，不保留分段/反向制动状态。
    * 阻尼后仍受原位置PID输出上限约束，单位RPM；不新增低速区限幅。 */
   speed_target -= cfg->velocity_damping_gain * (float)c->speed_rpm;
+  if (is_pitch_motor && s_pitch_vision_active && s_last_cmd.vision_valid &&
+      isfinite(s_last_cmd.vision_pitch_vel_rad_s)) {
+    float ratio = cfg->pitch_linkage_ratio > 0.0f ? cfg->pitch_linkage_ratio : 1.0f;
+    speed_target += s_last_cmd.vision_pitch_vel_rad_s * (30.0f / (float)M_PI) / ratio;
+  }
   float speed_limit = c->config->pid_outer.output_max;
   if (!isfinite(speed_target) || !isfinite(speed_limit) || speed_limit <= 0.0f) {
     yaw_invalidate();
@@ -605,7 +610,11 @@ int16_t GimbalController_YawControlWithCompensation(float rate_normalized,
     if (mode != YAW_CONTROL_MANUAL) rate_normalized = 0.0f;
     mode = YAW_CONTROL_MANUAL;
   }
+  bool vision_world = (mode == YAW_CONTROL_VISION && s_last_cmd.vision_absolute_world);
+  bool vision_world_spin = vision_world && s_last_cmd.yaw_rate_memo > 0.5f;
   if ((mode == YAW_CONTROL_VISION && !isfinite(s_last_cmd.vision_yaw_err_rad)) ||
+      (vision_world && (!sensor_data || !isfinite(sensor_data->yaw_total_angle))) ||
+      (vision_world_spin && (!sensor_data || !isfinite(sensor_data->g_gz))) ||
       (mode == YAW_CONTROL_SPIN &&
        (!sensor_data || !isfinite(sensor_data->yaw_total_angle) ||
         !isfinite(sensor_data->g_gz) || !isfinite(s_last_cmd.yaw_target_memo)))) {
@@ -613,8 +622,12 @@ int16_t GimbalController_YawControlWithCompensation(float rate_normalized,
     return 0;
   }
   float imu_sign = dy ? (float)dy->minor_ccw_sign : 1.0f;
-  float speed_feedback = mode == YAW_CONTROL_SPIN ?
-      imu_sign * sensor_data->g_gz * 30.0f / (float)M_PI : (float)yaw->speed_rpm;
+  bool use_imu_speed = (mode == YAW_CONTROL_SPIN) || vision_world_spin;
+  float imu_gz = (vision_world_spin && sensor_data->imu_valid && isfinite(sensor_data->g_gz_cal))
+                     ? sensor_data->g_gz_cal
+                     : (sensor_data ? sensor_data->g_gz : 0.0f);
+  float speed_feedback = use_imu_speed ?
+      imu_sign * imu_gz * 30.0f / (float)M_PI : (float)yaw->speed_rpm;
   bool mode_changed = !s_yaw_mode_valid || mode != s_yaw_mode;
   if (mode_changed) {
     yaw_reset_manual_stop();
@@ -708,8 +721,16 @@ int16_t GimbalController_YawControlWithCompensation(float rate_normalized,
     }
   } else if (mode == YAW_CONTROL_VISION) {
     s_scan_was_active = false;
-    /* 一帧误差只生成一次绝对目标，等待下帧时不能随实际位置重新锚定。 */
-    if (mode_changed || s_yaw_vision_frame != s_last_cmd.vision_frame) {
+    if (vision_world) {
+      /* SP 世界系绝对目标：每拍按当前 IMU 世界航向解最短弧误差，天然抑制底盘/大yaw扰动。 */
+      float target_yaw_deg = s_last_cmd.vision_yaw_err_rad * (180.0f / (float)M_PI);
+      float err_deg = remainderf(target_yaw_deg - sensor_data->yaw_total_angle, 360.0f);
+      s_yaw_reference.target_ticks = s_yaw_reference.position_ticks +
+          imu_sign * err_deg * (YAW_ENCODER_TICKS / 360.0f);
+      s_yaw_vision_frame = s_last_cmd.vision_frame;
+      yaw_vision_reanchored = true;
+    } else if (mode_changed || s_yaw_vision_frame != s_last_cmd.vision_frame) {
+      /* 旧 Seasky 相对误差：一帧误差只生成一次绝对目标，等待下帧时不随实际位置重新锚定。 */
       s_yaw_reference.target_ticks = s_yaw_reference.position_ticks +
           s_last_cmd.vision_yaw_err_rad * YAW_ENCODER_TICKS / (2.0f * (float)M_PI);
       s_yaw_vision_frame = s_last_cmd.vision_frame;
@@ -763,7 +784,9 @@ int16_t GimbalController_YawControlWithCompensation(float rate_normalized,
      * 和IMU RPM。不能把随底盘转动的等效编码目标误判为主动换向。 */
     float damping_target = mode == YAW_CONTROL_SPIN
         ? imu_sign * (s_last_cmd.yaw_target_memo + s_spin_turn_offset_deg) * YAW_ENCODER_TICKS / 360.0f
-        : s_yaw_reference.target_ticks;
+        : (vision_world
+            ? imu_sign * s_last_cmd.vision_yaw_err_rad * YAW_ENCODER_TICKS / (2.0f * (float)M_PI)
+            : s_yaw_reference.target_ticks);
     speed_target -= YawDamping_Update(&s_yaw_damping, cfg,
         angle_error * 360.0f / YAW_ENCODER_TICKS, speed_feedback,
         damping_target) * speed_feedback;
@@ -783,6 +806,15 @@ int16_t GimbalController_YawControlWithCompensation(float rate_normalized,
       speed_target = fmaxf(-cfg->brake_speed_rpm,
                            fminf(speed_target, cfg->brake_speed_rpm));
     }
+  }
+  if (mode == YAW_CONTROL_VISION && !cfg->speed_loop_only && !s_yaw_manual_braking &&
+      isfinite(s_last_cmd.vision_yaw_vel_rad_s) &&
+      fabsf(s_last_cmd.vision_yaw_vel_rad_s) > 1e-4f) {
+    float vel_ff_rpm = imu_sign * s_last_cmd.vision_yaw_vel_rad_s * (30.0f / (float)M_PI);
+    vel_ff_rpm = fmaxf(-cfg->vision_speed_rpm, fminf(vel_ff_rpm, cfg->vision_speed_rpm));
+    speed_target += vel_ff_rpm;
+    /* 跟踪高速移动目标时允许近零区速度上限抬升到前馈所需转速（仍受 vision_speed_rpm 约束）。 */
+    selected_rpm_limit = fmaxf(selected_rpm_limit, fabsf(vel_ff_rpm));
   }
   /* Apply the scan cap after the normal tracking and braking limits. */
   if (mode == YAW_CONTROL_MANUAL && isfinite(s_last_cmd.yaw_speed_cap_rpm) &&
@@ -1063,15 +1095,24 @@ static void process_gimbal_cmd(const MsgEvent *ev, void *user) {
       int16_t pitch_current = 0;
       if (s_yaw_reference.valid && !pitch_disabled) {
         MotorContext_t *pitch = MotorDriver_GetContext(s_pitch_motor_id);
-        if (use_vision_target && !isfinite(s_last_cmd.vision_pitch_err_rad)) {
+        if (use_vision_target &&
+            (!isfinite(s_last_cmd.vision_pitch_err_rad) ||
+             (s_last_cmd.vision_absolute_world && !isfinite(s_last_sensor.pitch)))) {
           yaw_invalidate();
         } else if (pitch) {
-          /* 视觉误差是弧度位置增量，不经过摇杆倍率或dt积分。
-           * 共用后面的pitch PID/阻尼/绝对限位；模式退出从实际位置接管。 */
-          if (use_vision_target && (!s_pitch_vision_active ||
+          const PitchControlConfig *cfg = pitch->config ? pitch->config->pitch_control : NULL;
+          float ratio = cfg && cfg->pitch_linkage_ratio > 0.0f ? cfg->pitch_linkage_ratio : 1.0f;
+          if (use_vision_target && s_last_cmd.vision_absolute_world) {
+            /* SP 世界系绝对仰角：按当前顶部 IMU pitch 计算相对枪管角误差，再经四连杆传动比换算到电机刻度。 */
+            float target_pitch_deg = s_last_cmd.vision_pitch_err_rad * (180.0f / (float)M_PI);
+            float err_deg = target_pitch_deg - s_last_sensor.pitch;
+            pitch->angle_target = (float)pitch->angle_raw +
+                err_deg * (YAW_ENCODER_TICKS / 360.0f) / ratio;
+            s_pitch_vision_frame = s_last_cmd.vision_frame;
+          } else if (use_vision_target && (!s_pitch_vision_active ||
               s_pitch_vision_frame != s_last_cmd.vision_frame)) {
-            const PitchControlConfig *cfg = pitch->config ? pitch->config->pitch_control : NULL;
-            float ratio = cfg && cfg->pitch_linkage_ratio > 0.0f ? cfg->pitch_linkage_ratio : 1.0f;
+            /* 视觉误差是弧度位置增量，不经过摇杆倍率或dt积分。
+             * 共用后面的pitch PID/阻尼/绝对限位；模式退出从实际位置接管。 */
             pitch->angle_target = (float)pitch->angle_raw +
                 s_last_cmd.vision_pitch_err_rad * (YAW_ENCODER_TICKS / (2.0f * (float)M_PI)) / ratio;
             s_pitch_vision_frame = s_last_cmd.vision_frame;

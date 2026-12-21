@@ -36,6 +36,14 @@ typedef struct {
     float c_ax;
     float c_ay;
     float c_az;
+
+    /* Fused gimbal quaternion [w, x, y, z] and bias-corrected rates (rad/s). */
+    float q[4];
+    float g_gx_cal;
+    float g_gy_cal;
+    float g_gz_cal;
+    uint32_t imu_timestamp_ms;
+    uint8_t imu_valid;
 } SensorData;
 
 #endif

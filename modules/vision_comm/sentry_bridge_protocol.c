@@ -96,3 +96,74 @@ size_t SentryBridge_BuildSt(const SentryBridgeTelemetry *telemetry,
     write_u16(frame + 37U, SentryBridge_Crc16X25(frame, 37U));
     return SENTRY_BRIDGE_ST_SIZE;
 }
+
+bool SentryBridge_ParseSp(const uint8_t *frame, size_t length,
+                          SentrySpVisionCommand *command)
+{
+    if (!frame || !command || length != SENTRY_BRIDGE_SP_RX_SIZE ||
+        frame[0] != 'S' || frame[1] != 'P') {
+        return false;
+    }
+    if (SentryBridge_Crc16X25(frame, length - 2U) != read_u16(frame + length - 2U)) {
+        return false;
+    }
+    uint8_t mode = frame[2];
+    if (mode > 2U) {
+        return false;
+    }
+    SentrySpVisionCommand parsed = {
+        .mode = mode,
+        .yaw_rad = read_f32(frame + 3U),
+        .yaw_vel_rad_s = read_f32(frame + 7U),
+        .yaw_acc_rad_s2 = read_f32(frame + 11U),
+        .pitch_rad = read_f32(frame + 15U),
+        .pitch_vel_rad_s = read_f32(frame + 19U),
+        .pitch_acc_rad_s2 = read_f32(frame + 23U),
+    };
+    if (!isfinite(parsed.yaw_rad) || !isfinite(parsed.yaw_vel_rad_s) ||
+        !isfinite(parsed.yaw_acc_rad_s2) || !isfinite(parsed.pitch_rad) ||
+        !isfinite(parsed.pitch_vel_rad_s) || !isfinite(parsed.pitch_acc_rad_s2) ||
+        fabsf(parsed.yaw_rad) > 3.15f || fabsf(parsed.pitch_rad) > 3.15f) {
+        return false;
+    }
+    *command = parsed;
+    return true;
+}
+
+size_t SentryBridge_BuildSp(const SentrySpGimbalTelemetry *telemetry,
+                            uint8_t *frame, size_t capacity)
+{
+    if (!telemetry || !frame || capacity < SENTRY_BRIDGE_SP_TX_SIZE) return 0U;
+    frame[0] = 'S';
+    frame[1] = 'P';
+    frame[2] = telemetry->mode;
+    for (unsigned i = 0U; i < 4U; ++i) {
+        write_f32(frame + 3U + i * 4U, telemetry->q[i]);
+    }
+    write_f32(frame + 19U, telemetry->yaw_rad);
+    write_f32(frame + 23U, telemetry->yaw_vel_rad_s);
+    write_f32(frame + 27U, telemetry->pitch_rad);
+    write_f32(frame + 31U, telemetry->pitch_vel_rad_s);
+    write_f32(frame + 35U, telemetry->bullet_speed_mps);
+    write_u16(frame + 39U, telemetry->bullet_count);
+    write_u16(frame + 41U, SentryBridge_Crc16X25(frame, 41U));
+    return SENTRY_BRIDGE_SP_TX_SIZE;
+}
+
+void SentryBridge_YprToQuaternion(float yaw_rad, float pitch_rad, float roll_rad,
+                                  float q_out[4])
+{
+    if (!q_out) return;
+    /* Intrinsic yaw(Z) * roll(Y) * pitch(X), exact inverse of QuaternionEKF.c and
+     * nyush-rm-vision/io/gimbal/gimbal.cpp quaternion_to_protocol_ypr(). */
+    float cz = cosf(yaw_rad * 0.5f);
+    float sz = sinf(yaw_rad * 0.5f);
+    float cy = cosf(roll_rad * 0.5f);
+    float sy = sinf(roll_rad * 0.5f);
+    float cx = cosf(pitch_rad * 0.5f);
+    float sx = sinf(pitch_rad * 0.5f);
+    q_out[0] = cz * cy * cx + sz * sy * sx;
+    q_out[1] = cz * cy * sx - sz * sy * cx;
+    q_out[2] = cz * sy * cx + sz * cy * sx;
+    q_out[3] = sz * cy * cx - cz * sy * sx;
+}
