@@ -99,13 +99,16 @@ uv run --with pyserial python3 scripts/sentry_web_teleop.py
 - 按住 W/S 前后、A/D 左右、Q/E 逆时针/顺时针旋转，松开归零。默认归一化速度 0.20，按 1–4 选 0.15/0.25/0.40/0.60。方向按钮按当前速度输出 0.5 s 标定脉冲，到时归零并保持 ARM，可对照 ST 指令和反馈。
 - **DISARM** 或 **空格 / E-STOP** 取消脉冲并撤销自主控制。页面失焦、隐藏或心跳超时（默认 0.30 s）也会触发停车，恢复控制须重新点 **ARM**。网页急停只作用于 SX，不能切断电源或覆盖遥控器输入。
 
-### 第 3 步：落地自动微调（平行度 + 小陀螺丝滑度）
-1. **消除内八/外八误差 $d = (\delta_A - \delta_B)/2$（最敏感方向 = 沿 A→B 对角线往返直行）**
+### 第 3 步：舵零点精修（刚性直梁硬对齐 / 落地微调）与小陀螺丝滑度
+1. **方式 A（推荐优先）：手工刚性直梁硬对齐**
+   - 保持 CAN 未解锁（零力矩），用刚性直尺或铝型材直梁贴紧两只主动舵轮轮面，使其机械共线且平行于两只从动全向轮滚动方向（`A→B` 为 `+X`）。
+   - 用 `can_calibrate.py --robot sentry_swerve --mode watch --duration 0 --json` 静采 2~3 秒，再用 `sentry_tune_analyze.py limits` 取出两轴 `circular_mean_ticks` 直接写入 `SENTRY_STEER_A_ZERO` / `SENTRY_STEER_B_ZERO`。不受地面打滑或单轮阻力差影响，通常一步即可压到 `< 0.5°`。
+2. **方式 B（可选复核）：下地直行消除内八/外八误差 $d = (\delta_A - \delta_B)/2$（最敏感方向 = 沿 A→B 对角线往返直行）**
    - 保持大/小 Yaw 相对底盘静止（顶部 IMU 随云台运动，开启世界航向稳像会污染底盘角速度），先排除单轮机械摩擦不均，再以低速（`0.2~0.3 m/s`）沿 `+X` 前进、再沿 `-X` 后退，记录 `can_calibrate.py --with-imu --json` 中的稳态 `gyro_z_deg_s`。
    - 计算奇对称角速度 $\omega_{\text{odd}} = (\bar\omega_+ - \bar\omega_-)/2$（自动抵消陀螺仪零偏）；在 A 后 `(-R,0)` / B 前 `(+R,0)` 坐标系下，平行度误差为：
      $$\hat d \approx -\frac{R\,\omega_{\text{odd}}}{u}\quad(\text{rad})$$
-   - 按 70% 步长反方向微调两零点（注意：使用 `tools/sentry_tune_analyze.py swerve --speed-mps` 前须确认其模块前后几何与 `--steer-ccw-sign` 符号已对齐 A 后 B 前）。
-2. **开启边转边走**
+   - 运行 `tools/sentry_tune_analyze.py swerve --input fwd.jsonl --reverse rev.jsonl --speed-mps <u_mps>`（默认 `--steer-ccw-sign -1`，已对齐 A 后 B 前几何）获取 `delta_Z_A_ticks` / `delta_Z_B_ticks`（按 70% 步长、单次上限 1°），1~2 轮可压到 `< 0.25°`。
+3. **开启边转边走**
    - 纯平移和纯小陀螺完全平稳后，再把 `g_swerve_sentry.enable_spin_translate_mix` 改为 `true`，按实车手感微调 `spin_translate_scale`（初始 `0.55`）与 `spin_drive_rpm`（初始 `2500`）。
 3. **装上 Odin One 后**
    - 注意 Odin 装在大 Yaw 刚体上且水平偏心 `113.6 mm`，标定和导航 TF 需经 `chassis -> 大Yaw编码器 -> ODIN` 换算。

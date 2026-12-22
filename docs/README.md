@@ -14,7 +14,7 @@
 ## 控制与安全
 
 - [全向轮底盘](omni-chassis.md)、[云台方向平移跟随](chassis-follow.md)
-- [哨兵运动算法与调参手册](guides/sentry-tuning.md)
+- [哨兵运动算法与调参手册](guides/sentry-tuning.md)、[哨兵整车联调与自瞄落地计划](guides/sentry-bringup-plan.md)
 - [GM6020 模式与当前配置](gm6020-control-modes.md)
 - [CAN 故障恢复](can-recovery.md)、[电机失联报警](motor-offline-alarm.md)
 - [拨弹堵转处理](feed-stall-recovery.md)、[云台上电与耦合补偿](guides/gimbal-compensation.md)
