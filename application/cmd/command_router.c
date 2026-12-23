@@ -361,6 +361,9 @@ RobotStatus CommandRouter_Route(CommandRouter *router,
                   router->spin_mode,
                   router->gimbal_follow_mode,
                   &output->chassis);
+    if (!output->chassis.enabled) {
+        output->chassis.active_brake = true;
+    }
     route_shooter(router, &input->remote, &output->shooter);
     route_gimbal(router, input, now_ms, dt_s, &router->gimbal_memory);
     output->gimbal = router->gimbal_memory;

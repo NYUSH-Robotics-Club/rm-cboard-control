@@ -147,6 +147,8 @@ enum {
     SX_SCAN_VALID = 0x01U,
     SX_STOP_SCAN = 0x02U,
     SX_SCAN_ENABLED = 0x04U,
+    SX_CHASSIS_FRAME = 0x08U, /* 1: 平移按固定底盘 FLU 坐标系执行；0: 默认按云台正方向旋转到底盘系。 */
+    SX_SPIN_MODE = 0x10U,     /* 1: 无 RC 自主模式下启用小陀螺（底盘自转 + 云台世界航向锁定）。 */
     SX_RELOCALIZE = 0x20U,
     SX_AUTONOMY = 0x40U,
     SX_NAV_YAW = 0x80U
@@ -164,15 +166,50 @@ static void apply_navigation(const RobotConfig_t *robot, const SentryBridgeComma
                           rc->ch[4] < -15 || rc->ch[4] > 15;
     bool localization_only = (flags & SX_RELOCALIZE) && !(flags & SX_NAV_YAW);
     bool stationary = fabsf(cmd->vx) < 1e-4f && fabsf(cmd->vy) < 1e-4f && fabsf(cmd->wz) < 1e-4f;
-    if (!stationary && !manual_chassis && (s_input.remote_online || !localization_only)) {
+    if (s_output.spin_mode && !s_input.remote_online) {
+        /* 无 RC 的 SX 小陀螺：默认复用 CommandRouter 已含 20ms 转速超前预测的云台系平移，
+         * 仅覆写自转速度 wz；显式置 SX_CHASSIS_FRAME 时改为底盘固定系平移。 */
+        float spin_wz = (isfinite(cmd->wz) && fabsf(cmd->wz) > 0.05f && fabsf(cmd->wz) <= 1.0f)
+                            ? cmd->wz
+                            : 0.6f;
+        ChassisCmd chassis = s_output.chassis;
+        chassis.wz = spin_wz;
+        chassis.spin_mode = true;
+        chassis.enabled = true;
+        bool has_trans = fabsf(cmd->vx) >= 1e-4f || fabsf(cmd->vy) >= 1e-4f;
+        bool chassis_frame = (flags & SX_CHASSIS_FRAME) != 0U;
+        if (!has_trans) {
+            chassis.vx = 0.0f;
+            chassis.vy = 0.0f;
+        } else if (fabsf(cmd->vx) > 1.0f || fabsf(cmd->vy) > 1.0f ||
+                   cmd->vx * cmd->vx + cmd->vy * cmd->vy > 1.0001f) {
+            chassis.vx = 0.0f;
+            chassis.vy = 0.0f;
+        } else if (chassis_frame) {
+            chassis.vx = cmd->vx;
+            chassis.vy = cmd->vy;
+        } else if (!input->yaw_heading_valid || !isfinite(input->yaw_relative_deg) ||
+                   (uint32_t)(now_ms - input->yaw_feedback_ms) > 20U) {
+            chassis.vx = 0.0f;
+            chassis.vy = 0.0f;
+        }
+        s_output.chassis = chassis;
+    } else if (!stationary && !manual_chassis && (s_input.remote_online || !localization_only)) {
         /* Invalid navigation must also cancel an RC spin request. */
         ChassisCmd chassis = {0};
+        bool chassis_frame = (flags & SX_CHASSIS_FRAME) != 0U;
         if (fabsf(cmd->wz) <= 1.0f && fabsf(cmd->vx) <= 1.0f && fabsf(cmd->vy) <= 1.0f &&
-            cmd->vx * cmd->vx + cmd->vy * cmd->vy <= 1.0001f &&
-            CommandRouter_GimbalToChassis(input, now_ms, cmd->vx, cmd->vy,
-                                           &chassis.vx, &chassis.vy)) {
-            chassis.wz = cmd->wz;
-            chassis.enabled = true;
+            cmd->vx * cmd->vx + cmd->vy * cmd->vy <= 1.0001f) {
+            if (chassis_frame) {
+                chassis.vx = cmd->vx;
+                chassis.vy = cmd->vy;
+                chassis.wz = cmd->wz;
+                chassis.enabled = true;
+            } else if (CommandRouter_GimbalToChassis(input, now_ms, cmd->vx, cmd->vy,
+                                                      &chassis.vx, &chassis.vy)) {
+                chassis.wz = cmd->wz;
+                chassis.enabled = true;
+            }
         }
         s_output.chassis = chassis;
     }
@@ -252,6 +289,7 @@ void CmdController_Task(uint32_t current_tick) {
             fabsf(sentry_command.vy) < 0.001f &&
             fabsf(sentry_command.wz) < 0.001f &&
             fabsf(sentry_command.gimbal_pitch_delta) < 0.001f &&
+            (sentry_command.control_flags & SX_SPIN_MODE) == 0U &&
             ((sentry_command.control_flags & SX_SCAN_ENABLED) == 0U ||
              (isfinite(sentry_command.scan_yaw_rate_deg_s) &&
               fabsf(sentry_command.scan_yaw_rate_deg_s) < 0.001f))) neutral = true;
@@ -278,7 +316,26 @@ void CmdController_Task(uint32_t current_tick) {
          * not activate spin or the shooter when autonomous control takes over. */
         memset(&route_input.remote, 0, sizeof(route_input.remote));
         route_input.remote.rc.s[0] = RC_SW_DOWN;
-        route_input.remote.rc.s[1] = RC_SW_DOWN;
+        bool sx_spin = (sentry_command.control_flags & SX_SPIN_MODE) != 0U &&
+                       (sentry_command.control_flags & (SX_RELOCALIZE | SX_NAV_YAW)) == 0U;
+        route_input.remote.rc.s[1] = sx_spin ? RC_SW_UP : RC_SW_DOWN;
+        if (sx_spin && (sentry_command.control_flags & SX_CHASSIS_FRAME) == 0U &&
+            isfinite(sentry_command.vx) && isfinite(sentry_command.vy) &&
+            fabsf(sentry_command.vx) <= 1.0f && fabsf(sentry_command.vy) <= 1.0f &&
+            sentry_command.vx * sentry_command.vx + sentry_command.vy * sentry_command.vy <= 1.0001f) {
+            /* 小陀螺下将云台系平移直接送入 CommandRouter，自动复用 20ms 转速超前预测。 */
+            route_input.remote.rc.ch[3] = (int16_t)lroundf(sentry_command.vx * 660.0f);
+            route_input.remote.rc.ch[2] = (int16_t)lroundf(-sentry_command.vy * 660.0f);
+        }
+        if (sx_spin &&
+            (sentry_command.control_flags & (SX_SCAN_VALID | SX_STOP_SCAN | SX_SCAN_ENABLED)) ==
+                (SX_SCAN_VALID | SX_SCAN_ENABLED) &&
+            isfinite(sentry_command.scan_yaw_rate_deg_s) &&
+            fabsf(sentry_command.scan_yaw_rate_deg_s) <= nav->max_scan_yaw_rate_deg_s) {
+            /* 小陀螺期间允许用网页/SX yaw 扫描率平移世界锁定角（SPIN_GIMBAL_YAW_ADJ = 120 deg/s）。 */
+            float norm = fmaxf(-1.0f, fminf(sentry_command.scan_yaw_rate_deg_s / 120.0f, 1.0f));
+            route_input.remote.rc.ch[0] = (int16_t)(-norm * 660.0f);
+        }
     } else s_autonomous_route_active = false;
     route_input.remote_online = outputs_armed_for_cycle &&
                                 (remote_online || autonomous);

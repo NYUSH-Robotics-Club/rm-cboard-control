@@ -12,9 +12,9 @@
 #define SENTRY_FRICTION_L_ID 2U
 #define SENTRY_LOADER_ID 3U
 
-#define SENTRY_STEER_A_ZERO 1030.0f  /* 正后舵轮 (-R,0) 硬对齐零点 (2026-12-22 静采均值 1029.96) */
-#define SENTRY_STEER_B_ZERO 6517.0f  /* 正前舵轮 (+R,0) 硬对齐零点 (2026-12-22 静采均值 6517.00) */
-#define SENTRY_YAW_FORWARD 6715U
+#define SENTRY_STEER_A_ZERO 1047.0f  /* 正后舵轮 (-R,0) 零点 (1030 +17 ticks 静态平行度闭环微调) */
+#define SENTRY_STEER_B_ZERO 6500.0f  /* 正前舵轮 (+R,0) 零点 (6517 -17 ticks 静态平行度闭环微调，保持中位航向不变) */
+#define SENTRY_YAW_FORWARD 6647U     /* 2026-12-23 5 朝向 IMU 速度积分闭环标定（由 6715 微调 -68 ticks / -3.0°） */
 #define SENTRY_SMALL_YAW_CENTER 4114U /* 实测硬限位 3802(右)..4426(左)，受机构遮挡总行程 27.4° (±13.7°) */
 #define SENTRY_PITCH_ZERO 5549.0f     /* 实测 IMU pitch=0.0° 水平编码 */
 #define SENTRY_PITCH_MIN 5495.0f      /* 主动运动下限：实测下限 5449 + 2° 安全余量 */
@@ -27,7 +27,7 @@
 #define SENTRY_MAX_SCAN_DEG_S 300.0f
 #else
 #define SENTRY_PITCH_CTRL_MODE MOTOR_CONTROL_APPLICATION
-#define SENTRY_MAX_SCAN_DEG_S 120.0f
+#define SENTRY_MAX_SCAN_DEG_S 240.0f
 #endif
 
 #ifdef SENTRY_STAND_TUNE_SMALL_YAW_ONLY
@@ -40,9 +40,9 @@
 #else
 #define SENTRY_DUAL_YAW_ENABLED true
 #define SENTRY_DUAL_YAW_FOLLOW_DISABLED false
-#define SENTRY_SMALL_YAW_OUTER_MAX_RPM 50.0f
-#define SENTRY_SMALL_YAW_INNER_OUT_MAX 8000.0f
-#define SENTRY_SMALL_YAW_INNER_INT_MAX 4500.0f
+#define SENTRY_SMALL_YAW_OUTER_MAX_RPM 75.0f
+#define SENTRY_SMALL_YAW_INNER_OUT_MAX 15000.0f
+#define SENTRY_SMALL_YAW_INNER_INT_MAX 8500.0f
 #endif
 
 #define DJI_ADDRESS_MODE(bus, hw, ctrl_mode) \
@@ -82,7 +82,7 @@ static const DualYawConfig s_dual_yaw = {
     .follow_deadband_deg = 2.0f,
     .follow_hold_deadband_deg = 6.0f,
     .follow_kp_rpm_per_deg = 0.8f,
-    .follow_max_rpm = 60.0f
+    .follow_max_rpm = 80.0f
 };
 
 static const NavBridgeConfig s_nav_bridge = {
@@ -110,20 +110,20 @@ static const SwerveChassisConfig g_swerve_sentry = {
     /* 实测两台舵机俯视逆时针编码均递减（转子朝下），steer_ccw_sign = -1。
      * A 在正后 (-R,0)：CCW 自转切向 -90° * (-1) = +2048；B 在正前 (+R,0)：+90° * (-1) = -2048。 */
     .steer_ccw_sign = -1,
-    .drive_max_rpm = 3000.0f,
-    .spin_drive_rpm = 2500.0f,
+    .drive_max_rpm = 6000.0f,
+    .spin_drive_rpm = 5000.0f,
     .vel_deadband = 0.08f,
     .spin_to_translate_deadband = 0.15f,
     .drive_output_deadband_rpm = 3.5f,
     .steer_max_delta_deg = 38.0f,
-    .steer_deadband_deg = 0.5f,
+    .steer_deadband_deg = 0.35f,
     .steer_drive_gate_deg = 45.0f,
     .steer_speed_limit_rpm = 108.3f,
     .steer_alignment_threshold_ticks = 100.0f,
     .steer_alignment_timeout_ms = 5000U,
     .steer_alignment_stable_cycles = 10U,
-    .enable_spin_translate_mix = false,
-    .spin_translate_scale = 0.55f,
+    .enable_spin_translate_mix = true,
+    .spin_translate_scale = 1.0f,
     .modules = {
         {1U, 3U, SENTRY_STEER_A_ZERO, 2048.0f, 1.0f},
         {2U, 4U, SENTRY_STEER_B_ZERO, -2048.0f, 1.0f}
@@ -133,7 +133,7 @@ static const SwerveChassisConfig g_swerve_sentry = {
 static const PitchControlConfig s_pitch_control = {
     .manual_rate_deg_s = 180.0f,
     .manual_stick_gain = 1.0f,
-    .velocity_damping_gain = 0.50f,
+    .velocity_damping_gain = 0.68f,
     .pitch_linkage_ratio = 1.195f, /* 四连杆在水平附近的局部传动比。 */
     /* 12 点全行程双向悬停拟合 (5530..6123 ticks)，0.85 欠补偿留给内环积分吸收残差与滞回。 */
     .load_gain = 0.85f,
@@ -167,13 +167,34 @@ static const YawControlConfig s_yaw_control = {
     .far_damping_gain = 0.35f
 };
 
+/* 哨兵小Yaw独立串级参数：低惯量轻枪头，放宽近端限速并加强相对阻尼以兼顾高速响应与无过冲急停。 */
+static const YawControlConfig s_minor_yaw_control = {
+    .manual_rate_deg_s = 615.234375f,
+    .manual_stick_gain = 1.0f,
+    .manual_speed_rpm = 80.0f,
+    .manual_stop_speed_rpm = 2.0f,
+    .vision_speed_rpm = 100.0f,
+    .speed_loop_only = false,
+    .near_error_deg = 3.0f,
+    .near_speed_rpm = 30.0f,
+    .brake_speed_rpm = 55.0f,
+    .near_damping_gain = 0.78f,
+    .near_damping_blend_deg = 1.5f,
+    .near_brake_release_rpm = 6.0f,
+    .near_brake_full_rpm = 18.0f,
+    .approach_error_deg = 12.0f,
+    .approach_speed_rpm = 55.0f,
+    .approach_damping_gain = 0.65f,
+    .far_damping_gain = 0.45f
+};
+
 /* 驱动速度环 RPM -> 原始电流，内环默认关闭。GM6020 刻度 -> RPM -> 电压。 */
 static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
     {
         DJI_M(CAN_CHANNEL_1, SENTRY_DRIVE_A_ID),
         .motor_id = 1, .direction = 1,
         .type = MOTOR_TYPE_M3508, .role = MOTOR_ROLE_CHASSIS_DRIVE,
-        .limits.m3508.speed_limit = 3000.0f,
+        .limits.m3508.speed_limit = 6000.0f,
         .pid_outer = {12.0f, 35.0f, 0.0f, 12000.0f, 4000.0f},
         .pid_inner = {0}
     },
@@ -181,7 +202,7 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
         DJI_M(CAN_CHANNEL_1, SENTRY_DRIVE_B_ID),
         .motor_id = 2, .direction = 1,
         .type = MOTOR_TYPE_M3508, .role = MOTOR_ROLE_CHASSIS_DRIVE,
-        .limits.m3508.speed_limit = 3000.0f,
+        .limits.m3508.speed_limit = 6000.0f,
         .pid_outer = {12.0f, 35.0f, 0.0f, 12000.0f, 4000.0f},
         .pid_inner = {0}
     },
@@ -189,15 +210,15 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
         DJI_GM(CAN_CHANNEL_1, SENTRY_STEER_A_ID, GM6020_COMMAND_VOLTAGE),
         .motor_id = 3, .direction = 1, .role = MOTOR_ROLE_CHASSIS_STEER,
         .limits.gm6020 = {.angle_max = 8191.0f, .initial_angle = SENTRY_STEER_A_ZERO},
-        .pid_outer = {0.18f, 0.0f, 0.0f, 108.3f, 0.0f},
-        .pid_inner = {220.0f, 380.0f, 0.0f, 15000.0f, 3000.0f}
+        .pid_outer = {0.24f, 0.0f, 0.0f, 108.3f, 0.0f},
+        .pid_inner = {180.0f, 1200.0f, 0.0f, 18000.0f, 8000.0f}
     },
     {
         DJI_GM(CAN_CHANNEL_1, SENTRY_STEER_B_ID, GM6020_COMMAND_VOLTAGE),
         .motor_id = 4, .direction = 1, .role = MOTOR_ROLE_CHASSIS_STEER,
         .limits.gm6020 = {.angle_max = 8191.0f, .initial_angle = SENTRY_STEER_B_ZERO},
-        .pid_outer = {0.18f, 0.0f, 0.0f, 108.3f, 0.0f},
-        .pid_inner = {220.0f, 380.0f, 0.0f, 15000.0f, 3000.0f}
+        .pid_outer = {0.24f, 0.0f, 0.0f, 108.3f, 0.0f},
+        .pid_inner = {180.0f, 1200.0f, 0.0f, 18000.0f, 8000.0f}
     },
     {
         DJI_GM(CAN_CHANNEL_1, SENTRY_BIG_YAW_ID, GM6020_COMMAND_VOLTAGE),
@@ -208,17 +229,17 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
         .limits.gm6020 = {.angle_max = 8191.0f, .initial_angle = -1.0f},
         .feedforward = {.velocity_gain = 100.0f, .bias = 0.0f, .output_max = 6000.0f},
         .yaw_control = &s_yaw_control,
-        .pid_outer = {0.14f, 0.0f, 0.0f, 80.0f, 0.0f},
-        .pid_inner = {340.0f, 750.0f, 0.0f, 12000.0f, 6500.0f}
+        .pid_outer = {0.30f, 0.0f, 0.0f, 80.0f, 0.0f},
+        .pid_inner = {260.0f, 900.0f, 0.0f, 18000.0f, 4500.0f}
     },
     {
         DJI_GM(CAN_CHANNEL_2, SENTRY_SMALL_YAW_ID, GM6020_COMMAND_VOLTAGE),
         .motor_id = 6, .direction = 1, .role = MOTOR_ROLE_GIMBAL_YAW_MINOR,
         .limits.gm6020 = {.angle_max = 8191.0f, .initial_angle = -1.0f},
-        .feedforward = {.velocity_gain = 100.0f, .bias = 0.0f, .output_max = 3500.0f},
-        .yaw_control = &s_yaw_control,
-        .pid_outer = {0.22f, 0.0f, 0.0f, SENTRY_SMALL_YAW_OUTER_MAX_RPM, 0.0f},
-        .pid_inner = {420.0f, 1100.0f, 0.0f, SENTRY_SMALL_YAW_INNER_OUT_MAX, SENTRY_SMALL_YAW_INNER_INT_MAX}
+        .feedforward = {.velocity_gain = 100.0f, .bias = 0.0f, .output_max = 5000.0f},
+        .yaw_control = &s_minor_yaw_control,
+        .pid_outer = {0.26f, 0.0f, 0.0f, SENTRY_SMALL_YAW_OUTER_MAX_RPM, 0.0f},
+        .pid_inner = {500.0f, 2400.0f, 0.0f, SENTRY_SMALL_YAW_INNER_OUT_MAX, SENTRY_SMALL_YAW_INNER_INT_MAX}
     },
     {
         DJI_GM_MODE(CAN_CHANNEL_2, SENTRY_PITCH_ID, GM6020_COMMAND_VOLTAGE, SENTRY_PITCH_CTRL_MODE),
@@ -228,10 +249,10 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
             .safe_angle_min = SENTRY_PITCH_SAFE_MIN, .safe_angle_max = SENTRY_PITCH_SAFE_MAX,
             .initial_angle = SENTRY_PITCH_ZERO, .gravity_zero_angle = SENTRY_PITCH_ZERO
         },
-        .feedforward = {.velocity_gain = 100.0f, .bias = 0.0f, .output_max = 4000.0f},
+        .feedforward = {.velocity_gain = 100.0f, .bias = 0.0f, .output_max = 5500.0f},
         .pitch_control = &s_pitch_control,
-        .pid_outer = {0.22f, 0.0f, 0.0f, 40.0f, 0.0f},
-        .pid_inner = {320.0f, 950.0f, 0.0f, 15000.0f, 4500.0f}
+        .pid_outer = {0.30f, 0.0f, 0.0f, 60.0f, 0.0f},
+        .pid_inner = {420.0f, 2200.0f, 0.0f, 18000.0f, 8000.0f}
     },
     /* 发射控制器按发现顺序给定负、正转速，左轮必须排在右轮前。 */
     {

@@ -913,6 +913,57 @@ static void test_dual_yaw(void) {
  assert(fabsf(remainderf(minor->angle_target - (float)minor->angle_raw, 8192.0f)) < 1e-4f);
  assert(big->pid_inner.target == 0.0f && outputs[5] == 0);
 
+ /* Stationary Big Yaw position hold: hand-pushing Big Yaw produces restoring torque
+  * back to its latched angle even when pushed past hold_deadband, and settles to 0 at lock. */
+ uint16_t locked_big = big->angle_raw;
+ big->angle_raw = (uint16_t)((locked_big + 100U) % 8192U); /* pushed +4.4 deg CCW */
+ sentry_step((GimbalCmd){.enabled = true}, true);
+ assert(big->pid_inner.target < 0.0f && outputs[5] < 0);
+ big->angle_raw = (uint16_t)((locked_big + 200U) % 8192U); /* pushed +8.8 deg CCW */
+ minor->angle_raw = 3950; /* minor counter-rotated -7.2 deg CW (> 6 deg hold deadband) */
+ sentry_step((GimbalCmd){.enabled = true}, true);
+ assert(big->pid_inner.target < 0.0f && outputs[5] < 0); /* still restores to locked_big */
+ big->angle_raw = locked_big;
+ minor->angle_raw = 4114;
+ sentry_step((GimbalCmd){.enabled = true}, true);
+ assert(big->pid_inner.target == 0.0f && outputs[5] == 0);
+
+ /* Dual-yaw SPIN mode: Big Yaw actively counter-rotates in world space to absorb
+  * chassis spin (big_world_rpm = imu_gz - minor_rel_rpm) instead of waiting on hold deadband. */
+ SensorData imu = {.yaw_total_angle = 0.0f, .g_gz = 1.0f}; /* +9.55 RPM CCW world disturbance */
+ MsgCenter_Publish(TOPIC_IMU_UPDATE, &imu, sizeof(imu));
+ minor->angle_raw = 4068; /* -2.0 deg CW (well inside 6.0 deg static hold deadband) */
+ minor->speed_rpm = 0;
+ big->speed_rpm = 0;
+ GimbalCmd spin_cmd = {.enabled = true, .yaw_rate_memo = 1.0f, .yaw_target_memo = 0.0f};
+ sentry_step(spin_cmd, true);
+ assert(outputs[5] < 0 && big->pid_inner.target < 0.0f); /* Big Yaw actively fights CCW spin */
+ imu.g_gz = 0.0f;
+ MsgCenter_Publish(TOPIC_IMU_UPDATE, &imu, sizeof(imu));
+
+ /* Dual-yaw high-speed VISION mode:
+  * 1) Large target jump (+35 deg) drives Big Yaw aggressively via cascade instead of static crawl;
+  * 2) Outward vision velocity feedforward must never push Small Yaw past its +/-9 deg soft limit. */
+ minor->angle_raw = 4114;
+ minor->speed_rpm = 0;
+ big->speed_rpm = 0;
+ GimbalCmd vis_big = {
+     .enabled = true, .vision_valid = true, .vision_absolute_world = true,
+     .vision_frame = 10U, .vision_yaw_err_rad = 35.0f * (float)M_PI / 180.0f,
+     .vision_yaw_vel_rad_s = 2.0f, .vision_pitch_err_rad = 0.0f
+ };
+ sentry_step(vis_big, true);
+ assert(big->pid_inner.target > 20.0f && outputs[5] > 0);
+ /* Place Small Yaw right on +9.0 deg soft limit with strong outward +CCW velocity FF:
+  * outward velocity target must be clamped to <= 0. */
+ minor->angle_raw = 4320; /* +9.05 deg */
+ minor->speed_rpm = 0;
+ big->speed_rpm = 0;
+ vis_big.vision_frame = 11U;
+ sentry_step(vis_big, true);
+ assert(minor->pid_inner.target <= 0.0f);
+ minor->angle_raw = 4114;
+
  /* Pitch safe_angle_max (6165) accepts resting 6155 on startup while clamping commanded
   * targets to angle_max (6135), and faults above safe_angle_max (6166). */
  dy.enabled = false;

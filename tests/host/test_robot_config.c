@@ -87,7 +87,7 @@ int main(void)
     assert(robot->chassis_type == CHASSIS_TYPE_SWERVE && robot->swerve && !robot->omni);
     assert(robot->nav_bridge && robot->nav_bridge->enabled);
     assert(robot->nav_bridge->allow_autonomy_without_rc && robot->nav_bridge->allow_reloc_scan);
-    assert(robot->nav_bridge->send_st_telemetry && robot->nav_bridge->max_scan_yaw_rate_deg_s == 120);
+    assert(robot->nav_bridge->send_st_telemetry && robot->nav_bridge->max_scan_yaw_rate_deg_s == 240);
     assert(robot->nav_bridge->enable_sp_vision && robot->nav_bridge->sp_yaw_sign == -1 &&
            robot->nav_bridge->sp_pitch_sign == 1 && robot->nav_bridge->sp_roll_sign == 1 &&
            robot->nav_bridge->sp_bullet_speed_mps > 0.0f);
@@ -99,7 +99,7 @@ int main(void)
     assert(dy && dy->enabled && !dy->follow_disabled && dy->minor_center_ticks == 4114 && dy->minor_ccw_sign == 1);
     assert(dy->minor_half_range_deg == 9 && dy->minor_safe_half_range_deg == 12.5f &&
            dy->follow_deadband_deg == 2.0f && dy->follow_hold_deadband_deg == 6.0f &&
-           dy->follow_kp_rpm_per_deg == 0.8f && dy->follow_max_rpm == 60);
+           dy->follow_kp_rpm_per_deg == 0.8f && dy->follow_max_rpm == 80);
     for (unsigned i = 0; i < 2; ++i) {
         assert(robot->swerve->modules[i].drive_motor_id == i+1);
         assert(robot->swerve->modules[i].steer_motor_id == i+3);

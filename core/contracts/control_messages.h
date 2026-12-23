@@ -15,6 +15,7 @@ typedef struct {
     float wz;
     bool enabled;
     bool spin_mode;
+    bool active_brake; /* true: 已武装在线且主动请求归零刹停；false: 急停/失联/未武装，立即切零电流。 */
 } ChassisCmd;
 
 typedef struct {

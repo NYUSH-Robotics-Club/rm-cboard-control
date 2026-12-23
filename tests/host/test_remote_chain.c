@@ -413,7 +413,7 @@ int main(void)
     now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
     assert(fabsf(gimbal.yaw_rate) < 1e-5f);
     bridge_command.control_flags &= (uint8_t)~0x02U;
-    bridge_command.scan_yaw_rate_deg_s = 121.0f; /* over the firmware cap */
+    bridge_command.scan_yaw_rate_deg_s = 241.0f; /* over the firmware cap */
     now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
     assert(fabsf(gimbal.yaw_rate) < 1e-5f);
     remote.rc.s[1] = RC_SW_UP;
@@ -479,7 +479,7 @@ int main(void)
     yaw_snapshot.feedback_timestamp_ms = now_ms;
     bridge_command.vx = 0.00009f;
     CmdController_Task(now_ms); MsgCenter_Dispatch();
-    assert(gimbal.enabled && !chassis.enabled && !chassis.spin_mode);
+    assert(gimbal.enabled && !chassis.enabled && !chassis.spin_mode && chassis.active_brake);
 
     /* Exercise the same controller with the actual sentry yaw ID, sign and scan policy. */
     robot = g_robot_config_sentry_swerve;
@@ -508,13 +508,40 @@ int main(void)
     minor_snapshot.feedback_timestamp_ms = now_ms - 21U;
     CmdController_Task(now_ms); MsgCenter_Dispatch();
     assert(!chassis.enabled);
+    /* SX_CHASSIS_FRAME (0x08) drives directly in chassis FLU frame without rotating by yaw. */
+    bridge_command.control_flags = 0x40U | 0x08U;
+    bridge_command.vx = 0.5f;
+    bridge_command.vy = -0.25f;
+    CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(chassis.enabled && fabsf(chassis.vx - 0.5f) < 1e-5f &&
+           fabsf(chassis.vy + 0.25f) < 1e-5f);
+    /* SX_SPIN_MODE (0x10) enables chassis spin + gimbal world heading lock + gimbal-frame translation. */
+    yaw_snapshot.feedback_timestamp_ms = now_ms + 4;
+    minor_snapshot.feedback_timestamp_ms = now_ms + 4;
+    yaw_snapshot.speed = 0.0f;
+    minor_snapshot.speed = 0.0f;
+    bridge_command = (SentryBridgeCommand){
+        .control_flags = 0x40U | 0x10U, .vx = 0.5f, .wz = 0.55f, .gimbal_pitch_delta = 0.2f};
+    now_ms += 4;
+    CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(chassis.enabled && chassis.spin_mode && fabsf(chassis.wz - 0.55f) < 1e-5f);
+    assert(fabsf(chassis.vx - 0.353553f) < 0.003f && fabsf(chassis.vy - 0.353553f) < 0.003f);
+    assert(gimbal.enabled && gimbal.yaw_rate_memo > 0.5f && fabsf(gimbal.pitch_rate - 0.2f) < 1e-5f);
+    /* Clearing SX_SPIN_MODE stops chassis spin while CommandRouter holds gimbal brake window. */
+    bridge_command = (SentryBridgeCommand){.control_flags = 0x40U};
+    now_ms += 4;
+    CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(!chassis.enabled && !chassis.spin_mode && chassis.active_brake && gimbal.yaw_rate_memo > 0.5f);
+    bridge_command.control_flags = 0x45U;
+    bridge_command.vx = 0.5f;
+    bridge_command.vy = 0.0f;
     minor_snapshot.feedback_timestamp_ms = now_ms;
     minor_snapshot.feedback_valid = false;
     CmdController_Task(now_ms); MsgCenter_Dispatch();
-    assert(!chassis.enabled);
+    assert(!chassis.enabled && !chassis.active_brake);
     robot.nav_bridge = NULL;
     now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
-    assert(!gimbal.enabled && !chassis.enabled);
+    assert(!gimbal.enabled && !chassis.enabled && !chassis.active_brake);
     bridge_valid = false;
     puts("nyush remote chain: PASS (original registry/decoder/daemon, source provenance, TC/IDLE, snapshot, BUSY retry without abort, command mapping, loss, error and reconnection)");
 }

@@ -47,12 +47,14 @@ pitch fields are reserved. Only search pitch may be NaN.
 |---|---|
 | 0x01 and 0x04 | Both required for a yaw scan |
 | 0x02 | Stop scan |
+| 0x08 | Chassis-fixed translation frame (+x chassis forward, +y left); omit for default gimbal-forward frame |
+| 0x10 | Spin mode without RC (chassis rotates at `wz` or default `0.6`, gimbal holds world heading) |
 | 0x20 | Relocalization scan, with chassis disabled without RC unless 0x80 is set |
 | 0x40 | Autonomy keepalive required without RC |
 | 0x80 | Nav2 yaw, permits simultaneous translation |
 
 Without 0x20 or 0x80 the sentry permits behavior-tree scans.
-It rejects scan rates above 120 deg/s in magnitude. The speed
+It rejects scan rates above 240 deg/s in magnitude. The speed
 reference is capped at the requested magnitude divided by six in RPM.
 Manual gimbal sticks, vision, spin hold and exit braking take priority.
 

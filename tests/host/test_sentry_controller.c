@@ -118,12 +118,12 @@ int main(void)
         assert(output[1] > 0 && output[2] > 0 && c->current_loop_enabled[0]);
         assert(g_sentry_monitor.magic == 0x53454E4DU && !(g_sentry_monitor.seq & 1U));
         assert(g_sentry_monitor.align_state == 2 && !g_sentry_monitor.drive_gated);
-        assert(c->speed_pids[0].target == 3000.0f && c->speed_pids[1].target == 3000.0f);
+        assert(c->speed_pids[0].target == 6000.0f && c->speed_pids[1].target == 6000.0f);
         /* A is 683 ticks (~30 degrees) off target. B remains aligned. */
         feedback(0, (uint16_t)((a0 + 8192U - 683U) % 8192U));
         command(true, 1);
-        assert(fabsf(c->speed_pids[0].target / 3000.0f - .8660254f) < .0002f);
-        assert(c->speed_pids[1].target == 3000.0f && !g_sentry_monitor.drive_gated);
+        assert(fabsf(c->speed_pids[0].target / 6000.0f - .8660254f) < .0002f);
+        assert(c->speed_pids[1].target == 6000.0f && !g_sentry_monitor.drive_gated);
         assert(g_sentry_monitor.drive_target_rpm[0] == (int16_t)c->speed_pids[0].target);
         feedback(0, a0);
         /* Only module B is off target. Both drives stop before the steering slew clamp. */
@@ -138,7 +138,7 @@ int main(void)
         feedback(0, a0);
         command(true, 1);
         assert(output[1] && output[2]);
-        assert(c->current_pids[0].actual == 25 && fabsf(measured - .1f) < .001f);
+        assert(c->current_pids[0].actual == 25 && fabsf(measured - .05f) < .001f);
         command(true, 0);
         assert(!output[1] && !output[2] && !c->current_pids[0].output);
         now += 101;
@@ -189,6 +189,47 @@ int main(void)
         assert(fabsf(remainderf(c->steer_target_angles[1] - b_strafe, 8192.0f)) < 1.0f);
     }
     assert(g_sentry_monitor.align_state == 2 && output[1] > 0 && output[2] > 0);
+    /* Active zero-RPM braking on armed neutral release (enabled=false, active_brake=true):
+     * opposes spinning wheels with pure proportional brake current, holds steer angles,
+     * drops to zero after settling <= 30 RPM for 60 ms, and immediately zeroes on disarm. */
+    for (unsigned i = 0; i < 2; ++i) {
+        MotorFeedbackEvent d = {.id = 1 + i, .tick_ms = now, .speed = 1200, .current = 0};
+        GM6020FeedbackEvent s = {.id = 3 + i, .angle = i ? b_strafe : a_strafe, .tick_ms = now};
+        MsgCenter_Publish(TOPIC_MOTOR_FEEDBACK, &d, sizeof(d));
+        MsgCenter_Publish(TOPIC_GM6020_FEEDBACK, &s, sizeof(s));
+    }
+    MsgCenter_Dispatch();
+    ChassisCmd brake_cmd = {.enabled = false, .active_brake = true};
+    MsgCenter_Publish(TOPIC_CHASSIS_CMD, &brake_cmd, sizeof(brake_cmd));
+    MsgCenter_Dispatch();
+    assert(output[1] < 0 && output[2] < 0);
+    assert(fabsf(remainderf(c->steer_target_angles[0] - a_strafe, 8192.0f)) < 1.0f);
+    /* Hard disarm (active_brake=false) immediately cuts braking current to 0. */
+    command(false, 0);
+    stopped();
+    /* Re-enter active brake and verify automatic settle cut-off after 60 ms at <= 30 RPM. */
+    MsgCenter_Publish(TOPIC_CHASSIS_CMD, &brake_cmd, sizeof(brake_cmd));
+    MsgCenter_Dispatch();
+    assert(output[1] < 0 && output[2] < 0);
+    for (unsigned i = 0; i < 2; ++i) {
+        MotorFeedbackEvent d = {.id = 1 + i, .tick_ms = now, .speed = 10, .current = 0};
+        MsgCenter_Publish(TOPIC_MOTOR_FEEDBACK, &d, sizeof(d));
+    }
+    MsgCenter_Dispatch();
+    MsgCenter_Publish(TOPIC_CHASSIS_CMD, &brake_cmd, sizeof(brake_cmd));
+    MsgCenter_Dispatch();
+    assert(output[1] == 0 && output[2] == 0); /* Inside stop deadband while settling (< 40 ms). */
+    now += 45U;
+    for (unsigned i = 0; i < 2; ++i) {
+        MotorFeedbackEvent d = {.id = 1 + i, .tick_ms = now, .speed = 10, .current = 0};
+        GM6020FeedbackEvent s = {.id = 3 + i, .angle = i ? b_strafe : a_strafe, .tick_ms = now};
+        MsgCenter_Publish(TOPIC_MOTOR_FEEDBACK, &d, sizeof(d));
+        MsgCenter_Publish(TOPIC_GM6020_FEEDBACK, &s, sizeof(s));
+    }
+    MsgCenter_Dispatch();
+    MsgCenter_Publish(TOPIC_CHASSIS_CMD, &brake_cmd, sizeof(brake_cmd));
+    MsgCenter_Dispatch();
+    stopped();
     assert(motors[2].motor_id == geometry.modules[0].steer_motor_id);
     motors[2].direction = -1;
     init();

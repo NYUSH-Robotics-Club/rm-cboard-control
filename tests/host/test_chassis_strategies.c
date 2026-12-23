@@ -28,6 +28,11 @@ static void expect_zero(const ChassisKinematicsOutput *o)
 static void test_swerve(void)
 {
     SwerveChassisConfig cfg = *g_robot_config_sentry_swerve.swerve;
+    assert(cfg.enable_spin_translate_mix && cfg.drive_max_rpm == 6000.0f && cfg.spin_drive_rpm == 5000.0f);
+    cfg.drive_max_rpm = 3000.0f;           /* Synthetic speed bounds for legacy unit checks below. */
+    cfg.spin_drive_rpm = 2500.0f;
+    cfg.enable_spin_translate_mix = false; /* Exercise non-mix path before enabling mix below. */
+    cfg.spin_translate_scale = 0.55f;      /* Preserve legacy synthetic mix arithmetic below. */
     cfg.steer_ccw_sign = 1;
     cfg.modules[0].steer_init_ticks = 1084.0f;
     cfg.modules[1].steer_init_ticks = 6530.0f;
@@ -100,13 +105,21 @@ static void test_swerve(void)
     assert(SwerveChassis_EstimateBodyVelocity(&cfg, out.drive_speed, out.steer_angle, &x, &y, &z));
     near(x, 0); near(y, .55f * 1000 / 4150); near(z, 1000.0f / 4150);
 
+    /* In spin_mode, translation keeps priority up to 1.0 while remaining headroom drives spin. */
+    cfg.spin_translate_scale = 1.0f;
+    in.spin_mode = true; in.vx = 0.6f; in.vy = 0; in.wz = 1.0f; in.max_drive_speed = 3000;
+    assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
+    assert(SwerveChassis_EstimateBodyVelocity(&cfg, out.drive_speed, out.steer_angle, &x, &y, &z));
+    near(x, 0.6f); near(y, 0.0f); assert(z > 0.45f);
+    cfg.spin_translate_scale = 0.55f;
+
     /* A reversed target adds a full turn and can round up to 16384. */
     cfg.modules[0].steer_init_ticks = nextafterf(8192.0f, 0.0f);
     in.spin_mode = false; in.vx = -1; in.vy = 0; in.wz = 0;
     assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
     assert(out.steer_angle[0] >= 0 && out.steer_angle[0] < 8192);
     cfg = *g_robot_config_sentry_swerve.swerve;
-    in.max_drive_speed = 3000;
+    in.max_drive_speed = cfg.drive_max_rpm;
     in.spin_mode = false; in.vx = 0; in.vy = 1; in.wz = 0;
     assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
     assert(SwerveChassis_EstimateBodyVelocity(&cfg, out.drive_speed, out.steer_angle, &x, &y, &z));

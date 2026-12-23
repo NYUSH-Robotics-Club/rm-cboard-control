@@ -31,5 +31,6 @@ exec "${PYTHON}" -u "${REPO_DIR}/scripts/sentry_web_teleop.py" \
     "${PORT_ARGS[@]}" \
     --bind 0.0.0.0 \
     --web-port 8799 \
+    --rate 50 \
     --heartbeat-timeout 0.8 \
     "$@"

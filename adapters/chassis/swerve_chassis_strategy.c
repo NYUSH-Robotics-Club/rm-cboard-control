@@ -28,7 +28,7 @@ static bool valid_config(const SwerveChassisConfig *c)
         !positive(c->steer_speed_limit_rpm) || !positive(c->steer_alignment_threshold_ticks) ||
         c->steer_alignment_threshold_ticks >= 4096 || !c->steer_alignment_timeout_ms ||
         !c->steer_alignment_stable_cycles || !positive(c->spin_translate_scale) ||
-        c->spin_translate_scale > 1) return false;
+        c->spin_translate_scale > 1.5f) return false;
 
     bool used[16] = {false};
     for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
@@ -98,6 +98,12 @@ static RobotStatus compute(const ChassisKinematicsInput *in, ChassisKinematicsOu
                 float scale = mag < c->vel_deadband ? 0 : c->spin_translate_scale;
                 float tangent_rad = m->spin_tangent_offset_ticks * c->steer_ccw_sign / TICKS_PER_RAD;
                 float spin_norm = spin * m->spin_drive_sign / c->drive_max_rpm;
+                if (in->spin_mode && scale > 0.0f) {
+                    /* 小陀螺边转边走时优先保证平移速度与普通模式一致，剩余轮速裕度分配给自转。 */
+                    float tx_mag = fminf(1.0f, mag * scale);
+                    float max_spin = fmaxf(0.25f, 1.0f - tx_mag);
+                    spin_norm = fmaxf(-max_spin, fminf(spin_norm, max_spin));
+                }
                 x = x * scale + cosf(tangent_rad) * spin_norm;
                 y = y * scale + sinf(tangent_rad) * spin_norm;
             }

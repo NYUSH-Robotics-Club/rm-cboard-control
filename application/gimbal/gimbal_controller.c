@@ -150,8 +150,31 @@ static bool s_yaw_manual_braking;
 static bool s_yaw_manual_low_speed_seen;
 static uint32_t s_yaw_manual_low_speed_since_ms;
 static float s_dual_yaw_cmd_ccw_rpm; /* 当前控制周期用户/扫描期望的逆时针转速，供大 yaw 连续巡航前馈。 */
+static bool s_dual_yaw_spin_hold;    /* SPIN/世界自瞄稳头期间，大 yaw 切换世界系角速度闭环主动抵消底盘自转。 */
+static bool s_dual_yaw_spin_was_active;
+static float s_dual_yaw_world_err_deg;
+static float s_dual_yaw_world_ccw_rpm;
+static bool s_dual_yaw_vision_active; /* 非自旋视觉自瞄期间，允许大 yaw 按完整目标误差+速度前馈高速跟随。 */
+static float s_dual_yaw_vision_err_deg;
+static float s_dual_yaw_vision_vel_ccw_rpm;
+static bool s_big_yaw_vision_tracking;
 static bool s_big_yaw_cruise;        /* 连续转向超过死区后锁存巡航态，松手或换向退出，避免死区边界开关震荡。 */
 static int8_t s_big_yaw_cruise_dir;  /* +1 逆时针巡航，-1 顺时针巡航。 */
+static bool s_big_yaw_hold_valid;    /* 静止锁角标志：解锁/刹停后锁存大 yaw 当前编码，用位置环抵抗外力并回原位。 */
+static float s_big_yaw_hold_ticks;   /* 静止锁存的大 yaw 目标编码 (0..8191)。 */
+static bool s_big_yaw_recentering;   /* 静态回中迟滞标志：超 hold_deadband 进入，回到安全内圈退出防边缘慢蠕动。 */
+static float s_big_in_minor_lpf_rpm; /* 经低通滤波的大 yaw 转速（映射至小 yaw 方向），避免 4 Hz 反作用力矩耦合振荡。 */
+static uint32_t s_big_in_minor_lpf_ms;
+
+static void big_yaw_reset_follow_state(void) {
+  s_big_yaw_cruise = false;
+  s_big_yaw_cruise_dir = 0;
+  s_big_yaw_hold_valid = false;
+  s_big_yaw_recentering = false;
+  s_big_yaw_vision_tracking = false;
+  s_big_in_minor_lpf_rpm = 0.0f;
+  s_big_in_minor_lpf_ms = 0U;
+}
 
 static void yaw_reset_manual_stop(void) {
   s_yaw_manual_stick_active = false;
@@ -354,8 +377,7 @@ static bool capture_startup_position(void) {
     s_yaw_mode_valid = false;
     s_scan_was_active = false;
     yaw_reset_manual_stop();
-    s_big_yaw_cruise = false;
-    s_big_yaw_cruise_dir = 0;
+    big_yaw_reset_follow_state();
     YawDamping_Reset(&s_yaw_damping);
     yaw->angle_target = (float)yaw->angle_raw;
     yaw->angle_initialized = true;
@@ -506,14 +528,15 @@ int16_t GimbalController_PitchControl(uint8_t id, float rate_normalized,
 
   float speed_target =
       PID_CalculateDivided(&c->pid_outer, error, 0.0f, 1U);
-  /* 单一实际速度阻尼：静止不削弱位置环出力，不保留分段/反向制动状态。
-   * 阻尼后仍受原位置PID输出上限约束，单位RPM；不新增低速区限幅。 */
-  speed_target -= cfg->velocity_damping_gain * (float)c->speed_rpm;
+  float pitch_vel_ff_rpm = 0.0f;
   if (is_pitch_motor && s_pitch_vision_active && s_last_cmd.vision_valid &&
       isfinite(s_last_cmd.vision_pitch_vel_rad_s)) {
     float ratio = cfg->pitch_linkage_ratio > 0.0f ? cfg->pitch_linkage_ratio : 1.0f;
-    speed_target += s_last_cmd.vision_pitch_vel_rad_s * (30.0f / (float)M_PI) / ratio;
+    pitch_vel_ff_rpm = s_last_cmd.vision_pitch_vel_rad_s * (30.0f / (float)M_PI) / ratio;
   }
+  /* 相对速度阻尼：手动/静止目标时等效原绝对阻尼；跟踪移动自瞄目标时仅阻尼速度误差，避免抵消速度前馈。 */
+  speed_target -= cfg->velocity_damping_gain * ((float)c->speed_rpm - pitch_vel_ff_rpm);
+  speed_target += pitch_vel_ff_rpm;
   float speed_limit = c->config->pid_outer.output_max;
   if (!isfinite(speed_target) || !isfinite(speed_limit) || speed_limit <= 0.0f) {
     yaw_invalidate();
@@ -613,6 +636,12 @@ int16_t GimbalController_YawControlWithCompensation(float rate_normalized,
   }
   const YawControlConfig *cfg = yaw->config->yaw_control;
   s_dual_yaw_cmd_ccw_rpm = 0.0f;
+  s_dual_yaw_spin_hold = false;
+  s_dual_yaw_world_err_deg = 0.0f;
+  s_dual_yaw_world_ccw_rpm = 0.0f;
+  s_dual_yaw_vision_active = false;
+  s_dual_yaw_vision_err_deg = 0.0f;
+  s_dual_yaw_vision_vel_ccw_rpm = 0.0f;
   /* 所有位置模式共用电机配置中的同一套串级PID。 */
   PID_Controller *outer_pid = &yaw->pid_outer;
   PID_Controller *inner_pid = &yaw->pid_inner;
@@ -657,8 +686,7 @@ int16_t GimbalController_YawControlWithCompensation(float rate_normalized,
   bool mode_changed = !s_yaw_mode_valid || mode != s_yaw_mode;
   if (mode_changed) {
     yaw_reset_manual_stop();
-    s_big_yaw_cruise = false;
-    s_big_yaw_cruise_dir = 0;
+    big_yaw_reset_follow_state();
     YawDamping_Reset(&s_yaw_damping);
     s_yaw_reference.target_ticks = s_yaw_reference.position_ticks;
     PID_Reset(outer_pid);
@@ -772,12 +800,19 @@ int16_t GimbalController_YawControlWithCompensation(float rate_normalized,
     }
   } else if (mode == YAW_CONTROL_VISION) {
     s_scan_was_active = false;
+    float unclipped_vision_err_ccw_deg = 0.0f;
     if (vision_world) {
       /* SP 世界系绝对目标：每拍按当前 IMU 世界航向解最短弧误差，天然抑制底盘/大yaw扰动。 */
       float target_yaw_deg = s_last_cmd.vision_yaw_err_rad * (180.0f / (float)M_PI);
       float err_deg = remainderf(target_yaw_deg - sensor_data->yaw_total_angle, 360.0f);
+      unclipped_vision_err_ccw_deg = err_deg;
       s_yaw_reference.target_ticks = s_yaw_reference.position_ticks +
           imu_sign * err_deg * (YAW_ENCODER_TICKS / 360.0f);
+      if (vision_world_spin) {
+        s_dual_yaw_spin_hold = true;
+        s_dual_yaw_world_err_deg = err_deg;
+        s_dual_yaw_world_ccw_rpm = imu_gz * (30.0f / (float)M_PI);
+      }
       s_yaw_vision_frame = s_last_cmd.vision_frame;
       yaw_vision_reanchored = true;
     } else if (mode_changed || s_yaw_vision_frame != s_last_cmd.vision_frame) {
@@ -786,6 +821,17 @@ int16_t GimbalController_YawControlWithCompensation(float rate_normalized,
           s_last_cmd.vision_yaw_err_rad * YAW_ENCODER_TICKS / (2.0f * (float)M_PI);
       s_yaw_vision_frame = s_last_cmd.vision_frame;
       yaw_vision_reanchored = true;
+    }
+    if (!vision_world) {
+      unclipped_vision_err_ccw_deg = (s_yaw_reference.target_ticks - s_yaw_reference.position_ticks) *
+          (360.0f / YAW_ENCODER_TICKS) * imu_sign;
+    }
+    if (dy && !vision_world_spin) {
+      s_dual_yaw_vision_active = true;
+      s_dual_yaw_vision_err_deg = unclipped_vision_err_ccw_deg;
+      if (isfinite(s_last_cmd.vision_yaw_vel_rad_s)) {
+        s_dual_yaw_vision_vel_ccw_rpm = s_last_cmd.vision_yaw_vel_rad_s * (30.0f / (float)M_PI);
+      }
     }
     rpm_limit = cfg->vision_speed_rpm;
   } else {
@@ -796,6 +842,9 @@ int16_t GimbalController_YawControlWithCompensation(float rate_normalized,
                       s_spin_turn_offset_deg;
     s_yaw_reference.target_ticks = s_yaw_reference.position_ticks +
                                   imu_sign * error_deg * YAW_ENCODER_TICKS / 360.0f;
+    s_dual_yaw_spin_hold = true;
+    s_dual_yaw_world_err_deg = error_deg;
+    s_dual_yaw_world_ccw_rpm = imu_gz * (30.0f / (float)M_PI);
     /* SPIN与遥控共用manual速度上限；底盘自转速度不由此参数决定。 */
   }
   if (!isfinite(s_yaw_reference.target_ticks) || !isfinite(speed_feedback)) {
@@ -830,17 +879,64 @@ int16_t GimbalController_YawControlWithCompensation(float rate_normalized,
     speed_target = PID_CalculateDivided(outer_pid, 0.0f, -angle_error,
                                         PID_YAW_OUTER_DIVIDER);
   }
+  float big_in_minor_rpm = 0.0f;
+  float big_in_minor_decouple_rpm = 0.0f;
+  if (dy && !use_imu_speed && !cfg->speed_loop_only && !s_yaw_manual_braking) {
+    const MotorContext_t *big = MotorDriver_GetContext(s_yaw_motor_id);
+    if (big && isfinite((float)big->speed_rpm)) {
+      big_in_minor_rpm = (float)big->speed_rpm *
+          (-RobotConfig_Get()->chassis_follow->yaw_ccw_sign) * (float)dy->minor_ccw_sign;
+      uint32_t now_ms = BspTime_NowMs();
+      if (s_big_in_minor_lpf_ms == 0U || (uint32_t)(now_ms - s_big_in_minor_lpf_ms) > 50U) {
+        s_big_in_minor_lpf_rpm = big_in_minor_rpm;
+      } else {
+        float dt_s = (float)(uint32_t)(now_ms - s_big_in_minor_lpf_ms) * 0.001f;
+        if (dt_s > 0.0f) {
+          /* 25 ms 低通滤除大/小 yaw 4 Hz 反作用力矩振荡，保留 0.90 速度解耦以吸收停手滑行与回中。 */
+          float alpha = dt_s / (0.025f + dt_s);
+          s_big_in_minor_lpf_rpm += alpha * (big_in_minor_rpm - s_big_in_minor_lpf_rpm);
+        }
+      }
+      s_big_in_minor_lpf_ms = now_ms;
+      big_in_minor_decouple_rpm = (mode == YAW_CONTROL_VISION)
+          ? (0.90f * s_big_in_minor_lpf_rpm)
+          : big_in_minor_rpm;
+    }
+  } else {
+    s_big_in_minor_lpf_rpm = 0.0f;
+    s_big_in_minor_lpf_ms = 0U;
+  }
+  float vision_vel_ff_rpm = 0.0f;
+  if (mode == YAW_CONTROL_VISION && !cfg->speed_loop_only && !s_yaw_manual_braking &&
+      isfinite(s_last_cmd.vision_yaw_vel_rad_s) &&
+      fabsf(s_last_cmd.vision_yaw_vel_rad_s) > 1e-4f) {
+    vision_vel_ff_rpm = imu_sign * s_last_cmd.vision_yaw_vel_rad_s * (30.0f / (float)M_PI);
+    vision_vel_ff_rpm = fmaxf(-cfg->vision_speed_rpm, fminf(vision_vel_ff_rpm, cfg->vision_speed_rpm));
+    /* 小 yaw 接近软限位时平滑衰减向外速度前馈，防止高速目标前馈顶穿 ±9° 软限位撞向硬止挡。 */
+    if (dy) {
+      float off_ticks = minor_offset_ticks(dy, yaw);
+      float off_deg = fabsf(off_ticks) * (360.0f / YAW_ENCODER_TICKS);
+      if (vision_vel_ff_rpm * off_ticks > 0.0f && off_deg > dy->minor_half_range_deg - 1.5f) {
+        float scale = fmaxf(0.0f, (dy->minor_half_range_deg - off_deg) / 1.5f);
+        vision_vel_ff_rpm *= scale;
+      }
+    }
+  }
   if (!cfg->speed_loop_only && !s_yaw_manual_braking) {
     /* 控制算法共用，目标与速度必须处于同一参考系：SPIN使用世界航向
-     * 和IMU RPM。不能把随底盘转动的等效编码目标误判为主动换向。 */
+     * 和IMU RPM。自瞄高速追踪时仅对相对目标速度误差施加阻尼，不抵消速度前馈。 */
     float damping_target = mode == YAW_CONTROL_SPIN
         ? imu_sign * (s_last_cmd.yaw_target_memo + s_spin_turn_offset_deg) * YAW_ENCODER_TICKS / 360.0f
         : (vision_world
             ? imu_sign * s_last_cmd.vision_yaw_err_rad * YAW_ENCODER_TICKS / (2.0f * (float)M_PI)
             : s_yaw_reference.target_ticks);
+    float damping_speed = speed_feedback;
+    if (mode == YAW_CONTROL_VISION) {
+      damping_speed = speed_feedback + big_in_minor_rpm - vision_vel_ff_rpm;
+    }
     speed_target -= YawDamping_Update(&s_yaw_damping, cfg,
-        angle_error * 360.0f / YAW_ENCODER_TICKS, speed_feedback,
-        damping_target) * speed_feedback;
+        angle_error * 360.0f / YAW_ENCODER_TICKS, damping_speed,
+        damping_target) * damping_speed;
   } else {
     YawDamping_Reset(&s_yaw_damping);
   }
@@ -858,14 +954,10 @@ int16_t GimbalController_YawControlWithCompensation(float rate_normalized,
                            fminf(speed_target, cfg->brake_speed_rpm));
     }
   }
-  if (mode == YAW_CONTROL_VISION && !cfg->speed_loop_only && !s_yaw_manual_braking &&
-      isfinite(s_last_cmd.vision_yaw_vel_rad_s) &&
-      fabsf(s_last_cmd.vision_yaw_vel_rad_s) > 1e-4f) {
-    float vel_ff_rpm = imu_sign * s_last_cmd.vision_yaw_vel_rad_s * (30.0f / (float)M_PI);
-    vel_ff_rpm = fmaxf(-cfg->vision_speed_rpm, fminf(vel_ff_rpm, cfg->vision_speed_rpm));
-    speed_target += vel_ff_rpm;
+  if (fabsf(vision_vel_ff_rpm) > 1e-4f) {
+    speed_target += vision_vel_ff_rpm;
     /* 跟踪高速移动目标时允许近零区速度上限抬升到前馈所需转速（仍受 vision_speed_rpm 约束）。 */
-    selected_rpm_limit = fmaxf(selected_rpm_limit, fabsf(vel_ff_rpm));
+    selected_rpm_limit = fmaxf(selected_rpm_limit, fabsf(vision_vel_ff_rpm));
   }
   /* Apply the scan cap after the normal tracking and braking limits. */
   if (mode == YAW_CONTROL_MANUAL && isfinite(s_last_cmd.yaw_speed_cap_rpm) &&
@@ -874,19 +966,23 @@ int16_t GimbalController_YawControlWithCompensation(float rate_normalized,
                                s_last_cmd.yaw_speed_cap_rpm);
   }
   /* 双 yaw 运动学速度解耦：大 yaw 转动（含松手惯性滑行与回中）时直接给小 yaw 叠加反向速度前馈，
-   * 避免小 yaw 等位置误差积累后才追赶，消除松手回拉与大 yaw 速度波动向枪口的传递。 */
+   * 视觉/鼠标模式使用低通+0.65增益，避免小 yaw 急反转反作用力矩与大 yaw 速度反馈形成 4 Hz 卡顿耦合。 */
   if (dy && !use_imu_speed && !cfg->speed_loop_only && !s_yaw_manual_braking) {
-    const MotorContext_t *big = MotorDriver_GetContext(s_yaw_motor_id);
-    if (big && isfinite((float)big->speed_rpm)) {
-      float big_in_minor_rpm = (float)big->speed_rpm *
-          (-RobotConfig_Get()->chassis_follow->yaw_ccw_sign) * (float)dy->minor_ccw_sign;
-      speed_target -= big_in_minor_rpm;
-      selected_rpm_limit = fminf(cfg->manual_speed_rpm,
-                                 fmaxf(selected_rpm_limit, fabsf(big_in_minor_rpm) + 5.0f));
-    }
+    speed_target -= big_in_minor_decouple_rpm;
+    float max_cap = (mode == YAW_CONTROL_VISION) ? cfg->vision_speed_rpm : cfg->manual_speed_rpm;
+    selected_rpm_limit = fminf(max_cap,
+                               fmaxf(selected_rpm_limit, fabsf(big_in_minor_decouple_rpm) + 5.0f));
   }
   speed_target = fmaxf(-selected_rpm_limit,
                        fminf(speed_target, selected_rpm_limit));
+  /* 软限位硬门禁：小 yaw 已在或超出 ±minor_half_range_deg 时，禁止前馈或解耦输出任何继续向外速度。 */
+  if (dy && !cfg->speed_loop_only && !s_yaw_manual_braking) {
+    float off_ticks = minor_offset_ticks(dy, yaw);
+    float range_ticks = dy->minor_half_range_deg * (YAW_ENCODER_TICKS / 360.0f);
+    if (fabsf(off_ticks) >= range_ticks && speed_target * off_ticks > 0.0f) {
+      speed_target = 0.0f;
+    }
+  }
 
   /* Validate even at standstill, where the zero-output path skips the PID. */
   float feedforward;
@@ -1084,8 +1180,8 @@ void GimbalController_CalculateAndDisplayCompensation(void) {
 static void stop_axis(uint8_t id) {
   if (id == 0xFF) return;
   if (id == s_yaw_motor_id) {
-    s_big_yaw_cruise = false;
-    s_big_yaw_cruise_dir = 0;
+    big_yaw_reset_follow_state();
+    s_dual_yaw_spin_was_active = false;
   }
   MotorContext_t *motor = MotorDriver_GetContext(id);
   if (motor) {
@@ -1101,6 +1197,50 @@ static bool big_yaw_follow(const DualYawConfig *dy, int16_t *command) {
   const MotorContext_t *minor = MotorDriver_GetContext(s_minor_yaw_motor_id);
   float offset_deg = minor_offset_ticks(dy, minor) * (360.0f / YAW_ENCODER_TICKS) *
                      dy->minor_ccw_sign;
+  float big_sign = -(float)RobotConfig_Get()->chassis_follow->yaw_ccw_sign;
+
+  /* 小陀螺/世界稳头模式：大 yaw 在世界系下主动抵消底盘自转并拉回小 yaw 中位，
+   * 避免 ±13.7° 窄行程小 yaw 在底盘旋转下迅速撞限位；反电动势前馈按转子相对底盘转速补偿。 */
+  if (s_dual_yaw_spin_hold) {
+    if (!s_dual_yaw_spin_was_active) {
+      big_yaw_reset_follow_state();
+      yaw_clear_speed_integral(&big->pid_inner, (float)big->speed_rpm);
+      s_dual_yaw_spin_was_active = true;
+    }
+    float big_world_err_deg = s_dual_yaw_world_err_deg + offset_deg;
+    float big_world_target_ccw_rpm = fmaxf(-dy->follow_max_rpm,
+        fminf(big_world_err_deg * 2.5f, dy->follow_max_rpm));
+    float minor_rel_ccw_rpm = (float)minor->speed_rpm * (float)dy->minor_ccw_sign;
+    float big_world_actual_ccw_rpm = s_dual_yaw_world_ccw_rpm - minor_rel_ccw_rpm;
+    float target = big_world_target_ccw_rpm * big_sign;
+    float actual = big_world_actual_ccw_rpm * big_sign;
+    if (!big->config || !isfinite(target) || !isfinite(actual)) return false;
+    float bemf_ff = 0.0f;
+    if (big->config->feedforward.output_max > 0.0f) {
+      if (!isfinite(big->config->feedforward.velocity_gain) ||
+          !isfinite(big->config->feedforward.output_max) ||
+          big->config->feedforward.output_max < 0.0f) return false;
+      float ff_raw = 0.75f * big->config->feedforward.velocity_gain * (float)big->speed_rpm;
+      bemf_ff = fmaxf(-big->config->feedforward.output_max,
+                      fminf(ff_raw, big->config->feedforward.output_max));
+    }
+    float previous_iout = big->pid_inner.iout;
+    float output = PID_Calculate(&big->pid_inner, target, actual) + bemf_ff;
+    float limit = fminf((float)MotorDriver_GetCommandLimit(s_yaw_motor_id),
+                        big->pid_inner.output_max);
+    if (!isfinite(output) || limit <= 0.0f) return false;
+    if (fabsf(output) > limit && output * big->pid_inner.error[0] > 0.0f) {
+      big->pid_inner.iout = previous_iout;
+      big->pid_inner.iterm = 0.0f;
+    }
+    *command = (int16_t)fmaxf(-limit, fminf(output, limit));
+    return true;
+  }
+  if (s_dual_yaw_spin_was_active) {
+    yaw_clear_speed_integral(&big->pid_inner, (float)big->speed_rpm);
+    s_dual_yaw_spin_was_active = false;
+  }
+
   int8_t cmd_dir = (s_dual_yaw_cmd_ccw_rpm > 0.25f) ? 1 :
                    (s_dual_yaw_cmd_ccw_rpm < -0.25f) ? -1 : 0;
   float excess = fabsf(offset_deg) - dy->follow_deadband_deg;
@@ -1115,34 +1255,144 @@ static bool big_yaw_follow(const DualYawConfig *dy, int16_t *command) {
     s_big_yaw_cruise_dir = cmd_dir;
   }
 
-  float ccw_rpm;
+  float ccw_rpm = 0.0f;
+  float target = 0.0f;
+  bool use_direct_target = false;
+  if (!s_dual_yaw_vision_active) {
+    s_big_yaw_vision_tracking = false;
+  }
   if (s_yaw_manual_braking) {
-    /* 松手刹停期间强制大 yaw 归零急刹，等双轴同步停稳后再进入静态保持。 */
+    /* 松手刹停期间强制大 yaw 归零急刹，等双轴同步停稳后再锁存新位置。 */
+    big_yaw_reset_follow_state();
+    ccw_rpm = 0.0f;
+  } else if (s_dual_yaw_vision_active) {
+    /* 自瞄/鼠标高速双 yaw 协同：
+     * - 静止微小瞄准 (<= 3.0° 且低速 <= 1.5 RPM) 锁死大 yaw，由低惯量小 yaw 独立瞬时精瞄；
+     * - 连续移动 (> 1.5 RPM / 9 deg/s) 或大幅跃变 (> 3.0°) 立即持续保持大 yaw 平滑跟随，
+     *   消除慢/中速匀速拖动鼠标时在死区边界反复锁死-猛冲造成的顿挫感。 */
     s_big_yaw_cruise = false;
     s_big_yaw_cruise_dir = 0;
-    ccw_rpm = 0.0f;
+    s_big_yaw_recentering = false;
+    float big_err_deg = s_dual_yaw_vision_err_deg + offset_deg;
+    float vel_ccw_rpm = s_dual_yaw_vision_vel_ccw_rpm;
+    float wake_deg = fmaxf(dy->follow_deadband_deg, 3.0f);
+    if (!s_big_yaw_vision_tracking &&
+        (fabsf(big_err_deg) > wake_deg || fabsf(vel_ccw_rpm) > 1.5f)) {
+      s_big_yaw_vision_tracking = true;
+      s_big_yaw_hold_valid = false;
+      PID_Reset(&big->pid_outer);
+    } else if (s_big_yaw_vision_tracking &&
+               fabsf(big_err_deg) <= 0.8f &&
+               fabsf(vel_ccw_rpm) <= 0.5f &&
+               fabsf((float)big->speed_rpm) <= 2.0f) {
+      s_big_yaw_vision_tracking = false;
+    }
+    if (s_big_yaw_vision_tracking) {
+      /* 匀减速制动包络 (a_brake = 220 deg/s^2) + 柔和近零线性段 (1.15 RPM/deg) + 目标速度前馈：
+       * 匹配带 Odin1 重负载大 yaw 的真实减速度，提前平缓收速，消除停手过冲与双轴反向回拉。 */
+      const float brake_accel_deg_s2 = 220.0f;
+      float abs_err = fabsf(big_err_deg);
+      /* 鼠标/目标停稳后近零区用柔和斜率 (0.65 RPM/deg) 平滑回中，避免大 yaw 反向猛拉造成停手回弹。 */
+      float lin_slope = (fabsf(vel_ccw_rpm) < 1.0f && abs_err < 6.0f) ? 0.65f : 1.15f;
+      float lin_rpm = abs_err * lin_slope;
+      float sqrt_rpm = sqrtf(2.0f * brake_accel_deg_s2 * abs_err) / 6.0f;
+      float pos_ccw_rpm = copysignf(fminf(lin_rpm, sqrt_rpm), big_err_deg);
+      float vel_ff_big_rpm = vel_ccw_rpm * big_sign;
+      float desired_rpm = pos_ccw_rpm * big_sign + vel_ff_big_rpm;
+      target = fmaxf(-dy->follow_max_rpm, fminf(desired_rpm, dy->follow_max_rpm));
+      use_direct_target = true;
+    } else {
+      if (!s_big_yaw_hold_valid) {
+        if (fabsf((float)big->speed_rpm) <= YAW_STOP_SPEED_EPS_RPM) {
+          s_big_yaw_hold_ticks = (float)big->angle_raw;
+          s_big_yaw_hold_valid = true;
+          PID_Reset(&big->pid_outer);
+        }
+      }
+      if (s_big_yaw_hold_valid) {
+        float hold_err_ticks = remainderf(s_big_yaw_hold_ticks - (float)big->angle_raw, YAW_ENCODER_TICKS);
+        if (fabsf(hold_err_ticks) <= 3.0f) {
+          PID_Reset(&big->pid_outer);
+          target = 0.0f;
+        } else {
+          float hold_rpm = PID_Calculate(&big->pid_outer, 0.0f, -hold_err_ticks);
+          float hold_cap = fminf(50.0f, dy->follow_max_rpm);
+          target = fmaxf(-hold_cap, fminf(hold_rpm, hold_cap));
+        }
+        use_direct_target = true;
+      } else {
+        ccw_rpm = 0.0f;
+      }
+    }
   } else if (s_big_yaw_cruise) {
     /* 巡航态仅用温和限幅回中修正 (±3 RPM)，防止大 yaw 超速后急刹造成“加速-减速-加速”段落感。 */
+    s_big_yaw_hold_valid = false;
+    s_big_yaw_recentering = false;
     float trim_rpm = fmaxf(-3.0f, fminf(offset_deg * 0.35f, 3.0f));
     ccw_rpm = s_dual_yaw_cmd_ccw_rpm + trim_rpm;
   } else {
-    /* 非巡航态（松手停稳或静态保持）：仅在远离中位超过静态安全死区时才回中，
-     * 避免松手时大 yaw 为追回小偏角继续滑行导致小 yaw 反向回拉。 */
+    /* 非巡航态（静止保持或静态回中）：
+     * - 静止停稳后锁存 s_big_yaw_hold_ticks，用大 yaw 自身位置/速度串级死锁当前角度，
+     *   外力掰动大 yaw 时立即产生恢复力矩并弹回原位；
+     * - 仅当大 yaw 未受外力扰动且小 yaw 主动偏出静态死区时，才迟滞回中并重新锁角，
+     *   彻底消除边缘慢蠕动与零力矩松脱。 */
     float hold_deadband = (dy->follow_hold_deadband_deg > 0.0f)
         ? dy->follow_hold_deadband_deg
         : dy->follow_deadband_deg;
-    float hold_excess = fabsf(offset_deg) - hold_deadband;
-    ccw_rpm = hold_excess > 0.0f ?
-        copysignf(hold_excess * dy->follow_kp_rpm_per_deg, offset_deg) : 0.0f;
+    float exit_deadband = (dy->follow_hold_deadband_deg > 0.0f)
+        ? fmaxf(dy->follow_deadband_deg, hold_deadband - 0.5f)
+        : hold_deadband;
+    float hold_err_ticks = s_big_yaw_hold_valid
+        ? remainderf(s_big_yaw_hold_ticks - (float)big->angle_raw, YAW_ENCODER_TICKS)
+        : 0.0f;
+    bool external_disturbance = s_big_yaw_hold_valid && fabsf(hold_err_ticks) > 15.0f;
+    if (!external_disturbance && fabsf(offset_deg) > hold_deadband) {
+      s_big_yaw_recentering = true;
+      s_big_yaw_hold_valid = false;
+    } else if (s_big_yaw_recentering && fabsf(offset_deg) <= exit_deadband) {
+      s_big_yaw_recentering = false;
+    }
+
+    if (s_big_yaw_recentering) {
+      float hold_excess = fabsf(offset_deg) - exit_deadband;
+      ccw_rpm = hold_excess > 0.0f
+          ? copysignf(hold_excess * dy->follow_kp_rpm_per_deg, offset_deg)
+          : 0.0f;
+    } else {
+      if (!s_big_yaw_hold_valid) {
+        if (fabsf((float)big->speed_rpm) <= YAW_STOP_SPEED_EPS_RPM) {
+          s_big_yaw_hold_ticks = (float)big->angle_raw;
+          s_big_yaw_hold_valid = true;
+          PID_Reset(&big->pid_outer);
+          hold_err_ticks = 0.0f;
+        }
+      }
+      if (s_big_yaw_hold_valid) {
+        if (fabsf(hold_err_ticks) <= 3.0f) {
+          PID_Reset(&big->pid_outer);
+          target = 0.0f;
+        } else {
+          float hold_rpm = PID_Calculate(&big->pid_outer, 0.0f, -hold_err_ticks);
+          float hold_cap = fminf(50.0f, dy->follow_max_rpm);
+          target = fmaxf(-hold_cap, fminf(hold_rpm, hold_cap));
+        }
+        use_direct_target = true;
+      } else {
+        ccw_rpm = 0.0f;
+      }
+    }
   }
-  ccw_rpm = fmaxf(-dy->follow_max_rpm, fminf(ccw_rpm, dy->follow_max_rpm));
-  float target = ccw_rpm * (-RobotConfig_Get()->chassis_follow->yaw_ccw_sign);
+  if (!use_direct_target) {
+    ccw_rpm = fmaxf(-dy->follow_max_rpm, fminf(ccw_rpm, dy->follow_max_rpm));
+    target = ccw_rpm * big_sign;
+  }
   float feedforward;
   if (!big->config || !calculate_feedforward(&big->config->feedforward, target, &feedforward))
     return false;
-  /* 回到跟随死区 (target == 0) 时立即清零旧方向静摩擦积分：
+  /* 回到跟随死区 / 松手刹停 (target == 0) 时立即清零旧方向静摩擦积分：
    * - 已静止则直接输出 0，不憋压发热；
-   * - 仍在滑行则用 1.0*Kp 比例主动反接制动（实测 2.5*Kp 会激发 ±45 RPM 极限环振荡）。 */
+   * - 仍在滑行则用温和比例阻尼主动反接制动（限增益 <= 140 counts/RPM、限幅 <= 6000），
+   *   避免高增益无滤波制动激发大 yaw 25 Hz 扭转共振啸叫（实测 260 counts/RPM / 18000 会起振）。 */
   if (target == 0.0f) {
     yaw_clear_speed_integral(&big->pid_inner, (float)big->speed_rpm);
     big->pid_inner.target = 0.0f;
@@ -1150,16 +1400,24 @@ static bool big_yaw_follow(const DualYawConfig *dy, int16_t *command) {
       *command = 0;
       return true;
     }
-    float brake = -big->pid_inner.Kp * (float)big->speed_rpm;
-    float limit = fminf((float)MotorDriver_GetCommandLimit(s_yaw_motor_id),
-                        big->pid_inner.output_max);
+    float brake_kp = fminf(big->pid_inner.Kp, 140.0f);
+    float brake = -brake_kp * (float)big->speed_rpm;
+    float limit = fminf(6000.0f,
+                        fminf((float)MotorDriver_GetCommandLimit(s_yaw_motor_id),
+                              big->pid_inner.output_max));
     if (!isfinite(brake) || limit <= 0.0f) return false;
     *command = (int16_t)fmaxf(-limit, fminf(brake, limit));
     return true;
   }
-  /* 跟随方向反转时快速泄放旧方向静摩擦积分，缩短重弹仓换向响应延迟。 */
+  /* 跟随方向反转时泄放旧方向积分；减速段 (>2.5 RPM 超速) 温和衰减 iout，
+   * 避免高速扫动积累的正向积分在停手时把大 yaw 推过头，同时不因匀速 ±2 RPM 编码抖动误清积分。 */
+  float big_spd_err = target - (float)big->speed_rpm;
   if (target * big->pid_inner.iout < 0.0f) {
     yaw_bleed_speed_integral(&big->pid_inner, (float)big->speed_rpm, YAW_REVERSE_INTEGRAL_FACTOR);
+  } else if (big_spd_err * big->pid_inner.iout < 0.0f &&
+             fabsf((float)big->speed_rpm) > fabsf(target) + 2.5f) {
+    big->pid_inner.iout *= 0.88f;
+    big->pid_inner.integral *= 0.88f;
   }
   float previous_iout = big->pid_inner.iout;
   float output = PID_Calculate(&big->pid_inner, target, big->speed_rpm) + feedforward;
@@ -1282,8 +1540,7 @@ static void process_gimbal_cmd(const MsgEvent *ev, void *user) {
     s_yaw_reference.valid = false;
     s_yaw_mode_valid = false;
     yaw_reset_manual_stop();
-    s_big_yaw_cruise = false;
-    s_big_yaw_cruise_dir = 0;
+    big_yaw_reset_follow_state();
     YawDamping_Reset(&s_yaw_damping);
     s_coupling_history_valid = false;
     stop_axis(s_pitch_motor_id);

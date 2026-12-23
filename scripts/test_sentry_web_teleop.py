@@ -1,14 +1,17 @@
 """Host-only checks for the sentry web controller and the real SX/ST codec."""
 
 import contextlib
+import csv
 from http.client import HTTPConnection
 import io
 import json
 import math
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -20,7 +23,7 @@ if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
 import sentry_web_teleop as web
-from sentry_bridge import ST_SIZE, build_st_frame, parse_sx_frame
+from sentry_bridge import SP_RX_SIZE, ST_SIZE, build_st_frame, crc16_x25, parse_sx_frame
 
 
 def wait_until(predicate, timeout=1.0):
@@ -35,7 +38,7 @@ class OptionsTests(unittest.TestCase):
     def test_defaults_and_boundaries(self):
         args = web.parse_args([])
         self.assertEqual((args.bind, args.web_port, args.baud), ("127.0.0.1", 8765, 115200))
-        self.assertEqual((args.rate, args.max_speed, args.heartbeat_timeout), (25, .60, .30))
+        self.assertEqual((args.rate, args.max_speed, args.heartbeat_timeout), (25, 1.0, .30))
         self.assertFalse(args.dry_run)
         for rate, timeout, port in ((5, .05, 0), (50, 5, 65535)):
             web.parse_args(["--rate", str(rate), "--heartbeat-timeout", str(timeout),
@@ -113,7 +116,7 @@ class ControllerTests(FrameChecks):
         self.assertTrue(state["armed"])
         self.assert_frame(self.ser.tx_log[-1])
         self.send(keys=["w"])
-        self.assert_frame(self.ser.tx_log[-1], (.2, 0, 0))
+        self.assert_frame(self.ser.tx_log[-1], (.45, 0, 0))
         before = len(self.ser.tx_log)
         self.assertFalse(self.send(armed=False)["armed"])
         self.assert_burst(self.ser.tx_log[before:])
@@ -121,19 +124,19 @@ class ControllerTests(FrameChecks):
 
     def test_key_mapping_and_limits(self):
         self.send("arm")
-        for keys, expected in [("w", (.6, 0, 0)), ("s", (-.6, 0, 0)), ("a", (0, .6, 0)),
-                               ("d", (0, -.6, 0)), ("q", (0, 0, .6)), ("e", (0, 0, -.6)),
-                               ("wsadqe", (0, 0, 0)), ("WAQ", (.6/math.sqrt(2), .6/math.sqrt(2), .6))]:
+        for keys, expected in [("w", (1.0, 0, 0)), ("s", (-1.0, 0, 0)), ("a", (0, 1.0, 0)),
+                               ("d", (0, -1.0, 0)), ("q", (0, 0, 1.0)), ("e", (0, 0, -1.0)),
+                               ("wsadqe", (0, 0, 0)), ("WAQ", (1.0/math.sqrt(2), 1.0/math.sqrt(2), 1.0))]:
             with self.subTest(keys=keys):
                 state = self.send(keys=list(keys), speed=4)
-                self.assertLessEqual(math.hypot(state["tx_vx"], state["tx_vy"]), .6)
+                self.assertLessEqual(math.hypot(state["tx_vx"], state["tx_vy"]), 1.0)
                 self.assert_frame(self.ser.tx_log[-1], expected)
         self.send(keys=["w", "e"], speed=-1)
         self.assert_frame(self.ser.tx_log[-1])
         self.send(vx=3, vy=4, wz=-4)
-        self.assert_frame(self.ser.tx_log[-1], (.36, .48, -.6))
+        self.assert_frame(self.ser.tx_log[-1], (.6, .8, -1.0))
         self.send(vx=1.7e308, vy=1.7e308, wz=.2)
-        self.assert_frame(self.ser.tx_log[-1], (.6/math.sqrt(2), .6/math.sqrt(2), .2))
+        self.assert_frame(self.ser.tx_log[-1], (1.0/math.sqrt(2), 1.0/math.sqrt(2), .2))
         self.assertEqual(web.clamp_velocity(0, -9, 7, 3), (0, -1, 1))
 
     def test_binary32_rounding_stays_inside_speed_cap(self):
@@ -144,6 +147,138 @@ class ControllerTests(FrameChecks):
                 self.assertLessEqual(x*x + y*y, limit*limit)
                 self.assertLessEqual(abs(z), limit)
                 self.assertAlmostEqual(math.hypot(x, y), limit, places=6)
+
+    def test_mouse_aim_sp_frames_and_lifecycle(self):
+        self.send("arm")
+        # Inject live SP telemetry baseline so mouse session anchors to (yaw=+30°, pitch=-5°).
+        self.control.sp_telemetry = {"gimbal_yaw_deg": 30.0, "gimbal_pitch_deg": -5.0}
+        before = len(self.ser.tx_log)
+        state = self.send(
+            mouse_aim=True,
+            mouse_session=1,
+            mouse_yaw_deg=-15.0,    # mouse right -> CW -> target IMU yaw = +15°
+            mouse_pitch_deg=-4.0,   # mouse up -> barrel up -> target IMU pitch = -9°
+            mouse_yaw_vel_deg_s=-120.0,
+            mouse_pitch_vel_deg_s=-30.0,
+            keys=["w"],
+            speed=0.45,
+        )
+        self.assertTrue(state["mouse_aim"])
+        self.assertEqual(state["active_cmd"], "drive+mouse")
+        self.assertAlmostEqual(state["mouse_target_yaw_deg"], 15.0, places=5)
+        self.assertAlmostEqual(state["mouse_target_pitch_deg"], -9.0, places=5)
+        tx = self.ser.tx_log[before:]
+        self.assertEqual(len(tx), 2)
+        self.assert_frame(tx[0], (0.45, 0, 0), flags=0x40)
+        sp = tx[1]
+        self.assertEqual(len(sp), SP_RX_SIZE)
+        self.assertEqual(sp[:2], b"SP")
+        self.assertEqual(struct.unpack("<H", sp[-2:])[0], crc16_x25(sp[:-2]))
+        mode, y_rad, yv, ya, p_rad, pv, pa = struct.unpack("<B6f", sp[2:-2])
+        self.assertEqual(mode, 1)
+        # sp_yaw_sign = -1 -> wire yaw_rad = -radians(+15°); sp_pitch_sign = +1 -> wire pitch_rad = +radians(-9°)
+        self.assertAlmostEqual(y_rad, -math.radians(15.0), places=5)
+        self.assertAlmostEqual(yv, math.radians(120.0), places=5)
+        self.assertAlmostEqual(p_rad, math.radians(-9.0), places=5)
+        self.assertAlmostEqual(pv, math.radians(-30.0), places=5)
+        self.assertEqual((ya, pa), (0.0, 0.0))
+
+        # Pitch target clamps cleanly inside [-16, +11] deg; yaw wraps across ±180°.
+        state = self.send(
+            mouse_aim=True, mouse_session=1, mouse_yaw_deg=170.0, mouse_pitch_deg=50.0,
+        )
+        self.assertAlmostEqual(state["mouse_target_yaw_deg"], -160.0, places=5)
+        self.assertAlmostEqual(state["mouse_target_pitch_deg"], 11.0, places=5)
+
+        # Pressing keyboard gimbal key preempts mouse aim and emits SP mode=0 cancel frame.
+        before = len(self.ser.tx_log)
+        state = self.send(mouse_aim=True, mouse_session=1, gimbal_keys=["left"])
+        self.assertFalse(state["mouse_aim"])
+        tx = self.ser.tx_log[before:]
+        self.assertEqual(len(tx), 2)
+        self.assertEqual(tx[1][:3], b"SP\x00")
+
+        # Invalid mouse payloads raise ValueError.
+        for bad in (
+            {"mouse_aim": 1},
+            {"mouse_aim": True, "mouse_session": -1},
+            {"mouse_aim": True, "mouse_yaw_deg": math.nan},
+            {"mouse_aim": True, "mouse_pitch_deg": math.inf},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.send(**bad)
+
+    def test_sp_tx_sign_roundtrip_and_smooth_tracker(self):
+        # Inject real MCU SP TX frame where IMU yaw = +50 deg -> wire yaw = -50 deg (sp_yaw_sign=-1).
+        payload = struct.pack(
+            "<2sB9fH", b"SP", 1, 1.0, 0.0, 0.0, 0.0,
+            -math.radians(50.0), -math.radians(10.0), math.radians(-6.0), math.radians(2.0),
+            25.0, 0,
+        )
+        sp_tx = payload + struct.pack("<H", crc16_x25(payload))
+        self.control.start()
+        self.ser.inject_rx(sp_tx)
+        wait_until(lambda: self.control.state()["sp_frames"] == 1)
+        st = self.control.state()
+        self.assertAlmostEqual(st["gimbal_yaw_deg"], 50.0, places=4)
+        self.assertAlmostEqual(st["gimbal_pitch_deg"], -6.0, places=4)
+        # Arm and enter mouse aim with 0 offset: must hold +50 deg (wire -50 deg), zero jump!
+        self.send("arm")
+        before = len(self.ser.tx_log)
+        self.send(mouse_aim=True, mouse_session=1, mouse_yaw_deg=0.0, mouse_pitch_deg=0.0)
+        sp_rx = [f for f in self.ser.tx_log[before:] if len(f) == SP_RX_SIZE][-1]
+        _, y_rad, _, _, p_rad, _, _ = struct.unpack("<B6f", sp_rx[2:-2])
+        self.assertAlmostEqual(y_rad, -math.radians(50.0), places=5)
+        self.assertAlmostEqual(p_rad, math.radians(-6.0), places=5)
+
+        # Critically-damped smoother moves monotonically with zero overshoot.
+        pos, vel = 0.0, 0.0
+        for _ in range(25):
+            pos, vel = web.step_critically_damped(pos, vel, 30.0, 0.02, wrap=False)
+            self.assertGreaterEqual(pos, 0.0)
+            self.assertLessEqual(pos, 30.001)
+        self.assertGreater(pos, 29.7)
+
+        # Fast >180 deg mouse swipe while turret is still at +50 deg must clamp target lead to
+        # +/-MOUSE_MAX_LEAD_DEG (+/-15 deg) so stopping the mouse stops the turret immediately
+        # with zero backlog coasting or 360-deg wrap.
+        before = len(self.ser.tx_log)
+        self.send(mouse_aim=True, mouse_session=1, mouse_yaw_deg=-250.0, mouse_pitch_deg=0.0)
+        sp_rx = [f for f in self.ser.tx_log[before:] if len(f) == SP_RX_SIZE][-1]
+        _, y_rad, _, _, _, _, _ = struct.unpack("<B6f", sp_rx[2:-2])
+        # Anchor +50, live +50, target clamped to 50 - 15 = +35 deg (wire -35 deg).
+        self.assertAlmostEqual(y_rad, -math.radians(35.0), places=4)
+
+    def test_recorder_saves_keyboard_mouse_and_telemetry_csv(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_dir = Path(tmp)
+            ctrl = web.TeleopController(self.ser, clock=lambda: self.now, record_dir=rec_dir, enable_swd_record=False)
+            self.addCleanup(ctrl.close)
+            seq = 0
+            def cmd(action="drive", **kw):
+                nonlocal seq
+                seq += 1
+                return ctrl.command({"client": "rec_test", "sequence": seq, "action": action, **kw})
+
+            st = cmd("record", recording=True)
+            self.assertTrue(st["recording"])
+            self.assertTrue(st["record_file"].startswith("rec_"))
+            cmd("arm")
+            self.now += 0.05
+            cmd("drive", keys=["w", "a"], speed=0.5, mouse_aim=True, mouse_session=1, mouse_yaw_deg=-10.0, mouse_pitch_deg=-2.0)
+            self.now += 0.05
+            st = cmd("record", recording=False)
+            self.assertFalse(st["recording"])
+            saved = rec_dir / st["record_file"]
+            self.assertTrue(saved.is_file())
+            with saved.open(encoding="utf-8") as fp:
+                rows = list(csv.DictReader(fp))
+            self.assertGreaterEqual(len(rows), 2)
+            self.assertEqual(rows[-1]["keys"], "a+w")
+            self.assertEqual(rows[-1]["mouse_aim"], "1")
+            self.assertAlmostEqual(float(rows[-1]["mouse_off_yaw"]), -10.0, places=2)
+            with self.assertRaises(ValueError):
+                cmd("record", recording="yes")
 
     def test_stale_stop_always_wins_and_preserves_sequence(self):
         for action in ("stop", "disarm", "estop"):
@@ -184,12 +319,12 @@ class ControllerTests(FrameChecks):
         self.send("arm")
         state = self.pulse()
         self.assertAlmostEqual(state["pulse_remaining_s"], .5)
-        self.assert_frame(self.ser.tx_log[-1], (.36, -.48, .6))
+        self.assert_frame(self.ser.tx_log[-1], (.6, -.8, 1.0))
         for self.now in (.2, .4, .499):
             state = self.send(keys=[])
             self.assertEqual(state["active_cmd"], "test")
             self.assertAlmostEqual(state["pulse_remaining_s"], .5 - self.now)
-            self.assert_frame(self.ser.tx_log[-1], (.36, -.48, .6))
+            self.assert_frame(self.ser.tx_log[-1], (.6, -.8, 1.0))
         self.now = .5
         state = self.control.state()
         self.assertTrue(state["armed"])
@@ -198,7 +333,7 @@ class ControllerTests(FrameChecks):
 
     def test_manual_override_cancels_pulse(self):
         self.send("arm")
-        for input_data, expected in [({"keys": ["s"]}, (-.2, 0, 0)),
+        for input_data, expected in [({"keys": ["s"]}, (-.45, 0, 0)),
                                      ({"keys": ["w", "s"]}, (0, 0, 0)),
                                      ({"wz": -.1}, (0, 0, -.1)),
                                      ({"cancel_pulse": True}, (0, 0, 0))]:
@@ -310,6 +445,53 @@ class ControllerTests(FrameChecks):
         self.assertEqual(flags2, web.SX_FLAG_AUTONOMY | web.SX_FLAG_SCAN_VALID | web.SX_FLAG_STOP_SCAN)
         self.assertEqual(scan2, 0.0)
         self.send("estop")
+        self.assert_burst(self.ser.tx_log[-3:])
+
+    def test_drive_frame_toggle_sets_and_clears_chassis_flag(self):
+        self.assertEqual(self.control.state()["drive_frame"], "gimbal")
+        self.send("arm")
+        state = self.send(keys=["w"], speed=0.25)
+        self.assertEqual(state["drive_frame"], "gimbal")
+        self.assertEqual(parse_sx_frame(self.ser.tx_log[-1])[5], web.SX_FLAG_AUTONOMY)
+        # Switch to chassis-fixed frame while driving.
+        state = self.send(keys=["w"], speed=0.25, drive_frame="chassis")
+        self.assertEqual(state["drive_frame"], "chassis")
+        self.assertEqual(parse_sx_frame(self.ser.tx_log[-1])[5],
+                         web.SX_FLAG_AUTONOMY | web.SX_FLAG_CHASSIS_FRAME)
+        # Pulse preserves chassis frame flag, and toggling back clears it.
+        self.pulse(drive_frame="chassis")
+        self.assertEqual(parse_sx_frame(self.ser.tx_log[-1])[5],
+                         web.SX_FLAG_AUTONOMY | web.SX_FLAG_CHASSIS_FRAME)
+        state = self.send("frame", drive_frame="gimbal")
+        self.assertEqual(state["drive_frame"], "gimbal")
+        self.assertEqual(parse_sx_frame(self.ser.tx_log[-1])[5], web.SX_FLAG_AUTONOMY)
+        with self.assertRaises(ValueError):
+            self.send("frame", drive_frame="world")
+        self.send("estop")
+        self.assert_burst(self.ser.tx_log[-3:])
+
+    def test_spin_mode_sets_flag_and_clears_on_estop(self):
+        with self.assertRaises(web.Conflict):
+            self.send("spin", spin=True)
+        self.send("arm")
+        state = self.send("spin", spin=True, spin_speed=0.65)
+        self.assertTrue(state["spin"])
+        self.assertAlmostEqual(state["spin_speed"], 0.65)
+        self.assertEqual(state["active_cmd"], "spin")
+        vx, vy, wz, _yd, _pd, flags, _scan, _sp = parse_sx_frame(self.ser.tx_log[-1])
+        self.assertEqual((vx, vy), (0.0, 0.0))
+        self.assertAlmostEqual(wz, 0.65, places=5)
+        self.assertEqual(flags, web.SX_FLAG_AUTONOMY | web.SX_FLAG_SPIN_MODE)
+        # Disabling spin clears flag and stops wz.
+        state = self.send("spin", spin=False)
+        self.assertFalse(state["spin"])
+        _vx, _vy, wz2, _yd, _pd, flags2, _scan, _sp = parse_sx_frame(self.ser.tx_log[-1])
+        self.assertEqual(wz2, 0.0)
+        self.assertEqual(flags2, web.SX_FLAG_AUTONOMY)
+        # E-stop also forces spin off.
+        self.send("spin", spin=True, spin_speed=-0.5)
+        state = self.send("estop")
+        self.assertFalse(state["spin"])
         self.assert_burst(self.ser.tx_log[-3:])
 
 
@@ -445,9 +627,9 @@ class HttpTests(FrameChecks):
         for bad in ({"vx": True}, {"vy": math.inf}, {"client": 3}, {"label": []}, {"sequence": False}):
             self.http("/pulse", dict(self.pulse, **bad), 400)
         state = self.http("/pulse", dict(self.pulse, duration_s=2))
-        self.assertAlmostEqual(state["tx_vx"], .36, places=6)
-        self.assertAlmostEqual(state["tx_vy"], -.48, places=6)
-        self.assertAlmostEqual(state["tx_wz"], -.60, places=6)
+        self.assertAlmostEqual(state["tx_vx"], .60, places=6)
+        self.assertAlmostEqual(state["tx_vy"], -.80, places=6)
+        self.assertAlmostEqual(state["tx_wz"], -1.0, places=6)
         self.http("/pulse", self.pulse, 409)
         self.http("/command", self.arm, 409)
         self.http("/command", dict(self.arm, action="stop", sequence=0))
@@ -477,7 +659,7 @@ class HttpTests(FrameChecks):
         for frame in self.ser.tx_log:
             self.assert_frame(frame, flags=0)
         page = self.http("/")
-        for marker in ("E-STOP (Space)", "sendBeacon", "visibilitychange", "randomUUID", "0.5s"):
+        for marker in ("E-STOP (Space)", "sendBeacon", "visibilitychange", "randomUUID", "0.5s", "aimpad", "requestPointerLock", "rec_btn"):
             self.assertIn(marker, page)
         self.assertNotIn("__CAP__", page)
         initial = self.http("/state")
@@ -487,15 +669,15 @@ class HttpTests(FrameChecks):
         self.assert_frame(self.ser.tx_log[-1])
         drive = dict(self.arm, action="drive", keys=["w"], sequence=2)
         self.http("/command", drive)
-        self.assert_frame(self.ser.tx_log[-1], (.2, 0, 0))
+        self.assert_frame(self.ser.tx_log[-1], (.45, 0, 0))
         diagonal = dict(drive, keys=["w", "a", "q"], speed=1, sequence=3)
         self.http("/command", diagonal)
-        self.assert_frame(self.ser.tx_log[-1], (.6/math.sqrt(2), .6/math.sqrt(2), .6))
+        self.assert_frame(self.ser.tx_log[-1], (1.0/math.sqrt(2), 1.0/math.sqrt(2), 1.0))
         self.http("/command", drive, 409)
         self.http("/command", dict(drive, client="b", sequence=0))
-        self.assert_frame(self.ser.tx_log[-1], (.2, 0, 0))
+        self.assert_frame(self.ser.tx_log[-1], (.45, 0, 0))
         self.http("/pulse", dict(self.pulse, client="b"))
-        self.assert_frame(self.ser.tx_log[-1], (.36, -.48, -.6))
+        self.assert_frame(self.ser.tx_log[-1], (.6, -.8, -1.0))
         self.http("/command", dict(drive, action="estop", sequence=0, client="b"))
         self.assert_burst(self.ser.tx_log[-3:])
         self.assertFalse(self.http("/command", drive)["armed"])

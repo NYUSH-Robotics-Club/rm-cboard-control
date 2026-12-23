@@ -17,6 +17,11 @@
 #define MOTOR_FEEDBACK_TIMEOUT_MS 100U
 #define TICKS_PER_DEG (8192.0f / 360.0f)
 #define RAD_PER_TICK (6.28318530718f / 8192.0f)
+#define CHASSIS_BRAKE_STOP_RPM 80.0f    /* M3508 转子 80 RPM (~2 cm/s) 视为停稳，避免齿轮间隙低速抽搐 */
+#define CHASSIS_BRAKE_SETTLE_MS 40U     /* 两轮停稳持续 40 ms 后撤力，避免静止憋压发热 */
+#define CHASSIS_BRAKE_MAX_MS 1500U      /* 主动制动超时兜底，防异常打滑长时间大电流 */
+#define CHASSIS_BRAKE_KP_SCALE 0.50f    /* 柔和纯比例阻尼制动（6 counts/RPM），防急刹抱死与回弹 */
+#define CHASSIS_BRAKE_CURRENT_MAX 6000.0f /* 限制最大制动力矩，避免轮胎打滑或车体点头回弹 */
 
 typedef struct {
     bool started;
@@ -35,6 +40,11 @@ static const MotorConfig_t *s_drive[SWERVE_MODULE_COUNT];
 static const MotorConfig_t *s_steer[SWERVE_MODULE_COUNT];
 static float s_max_rpm;
 static bool s_config_valid;
+static bool s_braking;
+static bool s_brake_settled_seen;
+static uint32_t s_brake_start_ms;
+static uint32_t s_brake_settled_since_ms;
+static float s_brake_hold_steer[SWERVE_MODULE_COUNT];
 
 static bool init_pid(PID_Controller *pid, const PIDParams_t *p)
 {
@@ -60,6 +70,8 @@ void ChassisController_Init(ChassisController *c)
     memset(c, 0, sizeof(*c));
     s_align = (SentrySteerAlign){0};
     s_last_cmd = (ChassisCmd){0};
+    s_braking = false;
+    s_brake_settled_seen = false;
     const RobotConfig_t *robot = RobotConfig_Get();
     s_swerve = robot ? robot->swerve : NULL;
     if (!s_swerve || robot->chassis_type != CHASSIS_TYPE_SWERVE ||
@@ -129,6 +141,8 @@ void ChassisController_Stop(ChassisController *c)
 {
     if (!c) return;
     c->running = false;
+    s_braking = false;
+    s_brake_settled_seen = false;
     /* A feedback gap or CAN disarm invalidates alignment but cannot clear a
      * timeout latch while the command is still enabled. */
     bool fault = s_align.fault && s_last_cmd.enabled;
@@ -218,15 +232,96 @@ static float clamp(float value, float limit)
     return fmaxf(-limit, fminf(value, limit));
 }
 
+/* 在线松手主动制动：锁住当前舵向，对驱动轮施加无积分纯比例反接制动，
+ * 两轮停稳持续 CHASSIS_BRAKE_SETTLE_MS 或超时后返回 false，由调用方切零电流。 */
+static bool apply_active_brake(ChassisController *c, uint32_t now)
+{
+    bool moving = false;
+    for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
+        if (fabsf((float)c->motor_feedbacks[i].speed) > CHASSIS_BRAKE_STOP_RPM) {
+            moving = true;
+        }
+    }
+    if (!s_braking) {
+        if (!moving) return false;
+        s_braking = true;
+        s_brake_start_ms = now;
+        s_brake_settled_seen = false;
+        for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
+            reset_drive(c, i);
+            s_brake_hold_steer[i] = (float)c->steer_feedbacks[i].angle;
+        }
+    }
+    if ((uint32_t)(now - s_brake_start_ms) >= CHASSIS_BRAKE_MAX_MS) {
+        return false;
+    }
+    if (!moving) {
+        if (!s_brake_settled_seen) {
+            s_brake_settled_seen = true;
+            s_brake_settled_since_ms = now;
+        } else if ((uint32_t)(now - s_brake_settled_since_ms) >= CHASSIS_BRAKE_SETTLE_MS) {
+            return false;
+        }
+    } else {
+        s_brake_settled_seen = false;
+    }
+
+    float errors[SWERVE_MODULE_COUNT];
+    for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
+        uint8_t drive = s_drive[i]->motor_id, steer = s_steer[i]->motor_id;
+        Motor_Feedback *d = &c->motor_feedbacks[i], *s = &c->steer_feedbacks[i];
+        if (fabsf((float)d->speed) <= CHASSIS_BRAKE_STOP_RPM) {
+            reset_drive(c, i);
+        } else {
+            float brake_kp = c->speed_pids[i].Kp * CHASSIS_BRAKE_KP_SCALE;
+            float brake_limit = fminf(c->speed_pids[i].output_max, CHASSIS_BRAKE_CURRENT_MAX);
+            float current = clamp(-brake_kp * (float)d->speed, brake_limit);
+            if (c->current_loop_enabled[i]) {
+                current = PID_Calculate(&c->current_pids[i], current, d->current);
+            }
+            c->speed_pids[i].target = 0.0f;
+            c->target_speeds[i] = 0.0f;
+            c->output_currents[i] = (int16_t)clamp(current, MotorDriver_GetCommandLimit(drive));
+        }
+
+        c->steer_target_angles[i] = s_brake_hold_steer[i];
+        errors[i] = remainderf(c->steer_target_angles[i] - s->angle, 8192.0f);
+        float error = errors[i];
+        float rpm = 0.0f;
+        if (fabsf(error) <= s_swerve->steer_deadband_deg * TICKS_PER_DEG) {
+            PID_Reset(&c->steer_pids[i]);
+        } else {
+            error = clamp(error, s_swerve->steer_max_delta_deg * TICKS_PER_DEG);
+            rpm = PID_Calculate(&c->steer_pids[i], 0.0f, -error);
+            rpm = clamp(rpm, s_swerve->steer_speed_limit_rpm);
+        }
+        float voltage = PID_Calculate(&c->steer_speed_pids[i], rpm, s->speed);
+        c->steer_output_currents[i] = (int16_t)clamp(voltage, MotorDriver_GetCommandLimit(steer));
+        if (MotorService_CommandConfigured(drive, 0.0f, c->output_currents[i]) != ROBOT_STATUS_OK ||
+            MotorService_CommandConfigured(steer, c->steer_target_angles[i], c->steer_output_currents[i]) != ROBOT_STATUS_OK) {
+            return false;
+        }
+    }
+    publish_monitor(c, now, errors, false);
+    return true;
+}
+
 void ChassisController_ComputeCurrents(ChassisController *c, uint32_t now)
 {
     if (!c) return;
     bool ready = s_config_valid && feedback_ready(c, now);
     if (!ready) VisionComm_SetSentryMeasuredVelocity(0, 0, 0);
-    if (!ready || !c->running || !s_last_cmd.enabled || !BspCan_OutputsArmed()) {
+    if (!ready || !BspCan_OutputsArmed() || s_align.fault) {
         ChassisController_Stop(c);
         return;
     }
+    if (!c->running || !s_last_cmd.enabled) {
+        if (s_last_cmd.active_brake && apply_active_brake(c, now)) return;
+        ChassisController_Stop(c);
+        return;
+    }
+    s_braking = false;
+    s_brake_settled_seen = false;
 
     bool gated = !s_align.complete;
     align_steer(c, now);
