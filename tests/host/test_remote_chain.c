@@ -483,16 +483,19 @@ int main(void)
 
     /* Exercise the same controller with the actual sentry yaw ID, sign and scan policy. */
     robot = g_robot_config_sentry_swerve;
-    bridge_command = (SentryBridgeCommand){.vx=.5f, .control_flags=0x45U, .scan_yaw_rate_deg_s=60};
+    DualYawConfig dy = *robot.dual_yaw;
+    dy.enabled = false; /* Exercise standalone big-yaw follow before enabling dual yaw. */
+    robot.dual_yaw = &dy;
+    bridge_command = (SentryBridgeCommand){
+        .vx=.5f, .gimbal_pitch_delta=-0.25f, .control_flags=0x45U, .scan_yaw_rate_deg_s=60};
     now_ms += 4;
     yaw_snapshot.position = (robot.chassis_follow->yaw_forward_ticks + 2048U) % 8192U;
     yaw_snapshot.feedback_timestamp_ms = now_ms;
     CmdController_Task(now_ms); MsgCenter_Dispatch();
     assert(chassis.enabled && !chassis.spin_mode && fabsf(chassis.vy - .5f) < 1e-5f);
-    assert(gimbal.yaw_speed_cap_rpm == 10 && !shooter.friction_enabled && !shooter.feed_enabled);
+    assert(gimbal.yaw_speed_cap_rpm == 10 && fabsf(gimbal.pitch_rate + 0.25f) < 1e-5f &&
+           !shooter.friction_enabled && !shooter.feed_enabled);
     /* Big yaw +90° CCW, minor yaw -45° CW across zero => total +45° CCW (+X,+Y). */
-    DualYawConfig dy = *robot.dual_yaw;
-    robot.dual_yaw = &dy;
     dy.minor_center_ticks = 64;
     minor_snapshot = yaw_snapshot;
     minor_snapshot.position = 8192 + 64 - 1024;

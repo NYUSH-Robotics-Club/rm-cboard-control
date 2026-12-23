@@ -39,14 +39,34 @@ static void test_swerve(void)
     assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
     assert(out.drive_count == 2 && out.steer_count == 2);
     near(out.drive_speed[0], 0); near(out.steer_angle[1], 6530);
+    /* Zero speed with valid steer feedback holds the current steer angle. */
+    in.steer_feedback_valid[0] = true; in.steer_current_ticks[0] = 3333;
+    in.steer_feedback_valid[1] = true; in.steer_current_ticks[1] = 7777;
+    assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
+    near(out.drive_speed[0], 0); near(out.steer_angle[0], 3333); near(out.steer_angle[1], 7777);
+    in.steer_feedback_valid[0] = false; in.steer_feedback_valid[1] = false;
     in.vx = -1;
     assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
     near(out.drive_speed[1], -3000); near(out.steer_angle[0], 1084);
+    /* Each module independently takes the shortest <=90 deg path on translation. */
     in.steer_feedback_valid[0] = true;
     in.steer_current_ticks[0] = 5180;
+    in.steer_feedback_valid[1] = true;
+    in.steer_current_ticks[1] = 6530;
     assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
-    near(out.drive_speed[1], 3000); near(out.steer_angle[1], 2434);
-    in.steer_feedback_valid[0] = false;
+    near(out.drive_speed[0], 3000); near(out.steer_angle[0], 5180);
+    near(out.drive_speed[1], -3000); near(out.steer_angle[1], 6530);
+    /* Pure spin also uses per-module 180 deg shortest-arc flip. */
+    in.vx = 0; in.vy = 0; in.wz = 1;
+    in.steer_current_ticks[0] = (float)((1084 + 2048 + 4096) % 8192);
+    in.steer_current_ticks[1] = (float)((6530 - 2048) % 8192);
+    assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
+    near(out.steer_angle[0], (float)((1084 + 2048 + 4096) % 8192));
+    near(out.drive_speed[0], -2500);
+    near(out.steer_angle[1], (float)((6530 - 2048) % 8192));
+    near(out.drive_speed[1], 2500);
+    in.wz = 0;
+    in.steer_feedback_valid[0] = false; in.steer_feedback_valid[1] = false;
     in.vx = 0; in.vy = 1;
     assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
     near(out.steer_angle[0], 3132); near(out.steer_angle[1], 386);

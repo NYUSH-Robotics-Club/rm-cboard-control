@@ -198,12 +198,12 @@ static void align_steer(ChassisController *c, uint32_t now)
         s_align.started = true;
         s_align.start_ms = now;
     }
+    /* Align directly to the active command's shortest-path steer targets rather
+     * than pulling both modules back to steer_init_ticks after every stop. */
     bool stable = true;
     for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
-        float init = s_swerve->modules[i].steer_init_ticks;
-        float error = remainderf(init - c->steer_feedbacks[i].angle, 8192.0f);
+        float error = remainderf(c->steer_target_angles[i] - c->steer_feedbacks[i].angle, 8192.0f);
         if (fabsf(error) > s_swerve->steer_alignment_threshold_ticks) stable = false;
-        c->steer_target_angles[i] = init;
         c->target_speeds[i] = 0;
     }
     s_align.stable_cycles = stable ? s_align.stable_cycles + 1U : 0U;

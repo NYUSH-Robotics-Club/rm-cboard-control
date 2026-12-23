@@ -81,9 +81,17 @@ static RobotStatus compute(const ChassisKinematicsInput *in, ChassisKinematicsOu
             return ROBOT_STATUS_INVALID_ARGUMENT;
         const SwerveModuleConfig *m = &c->modules[i];
         float offset = 0, rpm = 0;
+        bool has_target = false;
         if (!mix && tangent) {
             offset = m->spin_tangent_offset_ticks;
             rpm = spin * m->spin_drive_sign;
+            if (rpm != 0.0f) {
+                has_target = true;
+                if (reverse_closer(in, i, offset)) {
+                    offset += 4096.0f;
+                    rpm = -rpm;
+                }
+            }
         } else if (mix || mag >= c->vel_deadband) {
             float x = in->vx, y = in->vy;
             if (mix) {
@@ -96,15 +104,19 @@ static RobotStatus compute(const ChassisKinematicsInput *in, ChassisKinematicsOu
             rpm = hypotf(x, y) * c->drive_max_rpm;
             if (!isfinite(rpm)) return ROBOT_STATUS_INVALID_ARGUMENT;
             if (rpm > 0) {
+                has_target = true;
                 offset = atan2f(y, x) * TICKS_PER_RAD * c->steer_ccw_sign;
-                /* 平移由 A 统一决定反转，混合模式两轮独立选择短路径。 */
-                if (reverse_closer(in, mix ? i : 0, offset)) {
+                /* 每只舵轮独立选择 ±90° 最短路径，避免从旋转切平移或停启时绕 180°。 */
+                if (reverse_closer(in, i, offset)) {
                     offset += 4096.0f;
                     rpm = -rpm;
                 }
             }
         }
-        result.steer_angle[i] = wrap(m->steer_init_ticks + offset);
+        /* 零速指令且存在有效舵向反馈时保持原位，不强行回零点。 */
+        result.steer_angle[i] = (!has_target && in->steer_feedback_valid[i])
+            ? in->steer_current_ticks[i]
+            : wrap(m->steer_init_ticks + offset);
         result.drive_speed[i] = rpm;
         peak = fmaxf(peak, fabsf(rpm));
     }

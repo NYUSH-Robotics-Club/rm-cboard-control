@@ -178,6 +178,14 @@ static void apply_navigation(const RobotConfig_t *robot, const SentryBridgeComma
     }
 
     /* Manual gimbal input, a vision target and spin/exit hold own yaw first. */
+    bool pitch_manual = rc->ch[1] < -3 || rc->ch[1] > 3;
+    if (!pitch_manual && !s_output.gimbal.vision_valid &&
+        isfinite(cmd->gimbal_pitch_delta) &&
+        fabsf(cmd->gimbal_pitch_delta) <= 1.0f &&
+        fabsf(cmd->gimbal_pitch_delta) > 1e-4f) {
+        s_output.gimbal.pitch_rate = cmd->gimbal_pitch_delta;
+    }
+
     bool scan_allowed = (flags & (SX_RELOCALIZE | SX_NAV_YAW))
         ? nav->allow_reloc_scan : nav->allow_bt_scan;
     float rate = cmd->scan_yaw_rate_deg_s;
@@ -243,6 +251,7 @@ void CmdController_Task(uint32_t current_tick) {
             fabsf(sentry_command.vx) < 0.001f &&
             fabsf(sentry_command.vy) < 0.001f &&
             fabsf(sentry_command.wz) < 0.001f &&
+            fabsf(sentry_command.gimbal_pitch_delta) < 0.001f &&
             ((sentry_command.control_flags & SX_SCAN_ENABLED) == 0U ||
              (isfinite(sentry_command.scan_yaw_rate_deg_s) &&
               fabsf(sentry_command.scan_yaw_rate_deg_s) < 0.001f))) neutral = true;

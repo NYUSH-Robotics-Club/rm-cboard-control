@@ -45,8 +45,8 @@ except ImportError:
 
 try:
     from sentry_bridge import (
-        McuStreamParser, SX_SIZE, acquire_port_lock, build_sx_frame,
-        release_port_lock, resolve_serial_port,
+        McuStreamParser, SP_TX_SIZE, SX_SIZE, acquire_port_lock, build_sx_frame,
+        parse_sp_tx_frame, release_port_lock, resolve_serial_port,
     )
 finally:
     if serial is None:
@@ -56,12 +56,19 @@ finally:
 
 
 SX_FLAG_NONE = 0x00
+SX_FLAG_SCAN_VALID = 0x01
+SX_FLAG_STOP_SCAN = 0x02
+SX_FLAG_SCAN_ENABLED = 0x04
 SX_FLAG_AUTONOMY = 0x40
 DEFAULT_RATE_HZ = 25.0
 MIN_RATE_HZ = 5.0
 MAX_RATE_HZ = 50.0
 DEFAULT_MAX_SPEED = 0.60
 DEFAULT_SPEED = 0.20
+DEFAULT_GIMBAL_YAW_DEG_S = 35.0
+MAX_GIMBAL_YAW_DEG_S = 120.0
+DEFAULT_GIMBAL_PITCH_RATE = 0.22
+MAX_GIMBAL_PITCH_RATE = 0.60
 DEFAULT_HEARTBEAT_TIMEOUT_S = 0.30
 STOP_BURST_COUNT = 3
 PULSE_MIN_DURATION_S = 0.05
@@ -69,6 +76,7 @@ PULSE_MAX_DURATION_S = 2.0
 ZERO = (0.0, 0.0, 0.0)
 STOP_ACTIONS = ("stop", "disarm", "estop")
 DRIVE_KEYS = frozenset("wasdqe")
+GIMBAL_KEYS = frozenset(("up", "down", "left", "right", "i", "k", "j", "l"))
 ST_FIELDS = (
     "cmd_vx", "cmd_vy", "cmd_wz", "real_vx", "real_vy", "real_wz",
     "robot_status", "game_status", "stage_remain_time", "robot_id",
@@ -176,6 +184,30 @@ def drive_input(data, max_speed):
     return clamp_velocity(*axes, min(speed, max_speed)), bool(held)
 
 
+def gimbal_input(data):
+    """Parse optional gimbal yaw (deg/s) and normalized pitch rate commands."""
+    yaw_speed = min(MAX_GIMBAL_YAW_DEG_S, max(0.0, number(data.get("gimbal_yaw_speed", DEFAULT_GIMBAL_YAW_DEG_S))))
+    pitch_speed = min(MAX_GIMBAL_PITCH_RATE, max(0.0, number(data.get("gimbal_pitch_speed", DEFAULT_GIMBAL_PITCH_RATE))))
+    if "gimbal_keys" in data:
+        keys = data["gimbal_keys"]
+        if not isinstance(keys, list) or any(
+            not isinstance(k, str) or k.lower() not in GIMBAL_KEYS for k in keys
+        ):
+            raise ValueError("expected a list of gimbal keys")
+        held = {k.lower() for k in keys}
+        left = ("left" in held) or ("j" in held)
+        right = ("right" in held) or ("l" in held)
+        up = ("up" in held) or ("i" in held)
+        down = ("down" in held) or ("k" in held)
+        # Yaw: +deg/s is CCW (left); Pitch: negative rate lowers encoder -> barrel pitches UP.
+        yaw_rate = (int(left) - int(right)) * yaw_speed
+        pitch_rate = (int(down) - int(up)) * pitch_speed
+        return (yaw_rate, pitch_rate), bool(held)
+    yaw_rate = max(-MAX_GIMBAL_YAW_DEG_S, min(MAX_GIMBAL_YAW_DEG_S, number(data.get("yaw_rate_deg_s", 0.0))))
+    pitch_rate = max(-MAX_GIMBAL_PITCH_RATE, min(MAX_GIMBAL_PITCH_RATE, number(data.get("pitch_rate", 0.0))))
+    return (yaw_rate, pitch_rate), (yaw_rate != 0.0 or pitch_rate != 0.0)
+
+
 class TeleopController:
     """The condition protects the entire transition through the last SX write."""
 
@@ -198,14 +230,20 @@ class TeleopController:
         self.armed = False
         self.active_cmd = "disarmed"
         self.velocity = ZERO
+        self.gimbal = (0.0, 0.0)
+        self.gimbal_scan_active = False
         self.pulse_end = None
         self.next_tx = 0.0
         self.tx_frames = 0
         self.tx_velocity = ZERO
+        self.tx_gimbal = (0.0, 0.0)
         self.tx_flags = SX_FLAG_NONE
         self.telemetry = {}
         self.st_time = None
         self.st_frames = 0
+        self.sp_telemetry = {}
+        self.sp_time = None
+        self.sp_frames = 0
 
     def start(self):
         with self.changed:
@@ -226,13 +264,25 @@ class TeleopController:
         self.ser.close()
 
     def _write(self):
-        flags = SX_FLAG_AUTONOMY if self.armed else SX_FLAG_NONE
-        frame = build_sx_frame(*self.velocity, flags, 0.0, math.nan)
+        yaw_rate, pitch_rate = self.gimbal if self.armed else (0.0, 0.0)
+        if not self.armed:
+            flags = SX_FLAG_NONE
+            self.gimbal_scan_active = False
+        elif yaw_rate != 0.0:
+            flags = SX_FLAG_AUTONOMY | SX_FLAG_SCAN_VALID | SX_FLAG_SCAN_ENABLED
+            self.gimbal_scan_active = True
+        elif self.gimbal_scan_active:
+            flags = SX_FLAG_AUTONOMY | SX_FLAG_SCAN_VALID | SX_FLAG_STOP_SCAN
+            self.gimbal_scan_active = False
+        else:
+            flags = SX_FLAG_AUTONOMY
+        frame = build_sx_frame(*self.velocity, flags, yaw_rate, math.nan, gimbal_pitch_delta=pitch_rate)
         self.next_tx = self.clock() + 1.0 / self.rate_hz
         if self.ser.write(frame) != SX_SIZE:
             raise OSError("short SX write")
         self.tx_frames += 1
         self.tx_velocity = self.velocity
+        self.tx_gimbal = (yaw_rate, pitch_rate)
         self.tx_flags = flags
 
     def _fault(self, exc):
@@ -244,6 +294,7 @@ class TeleopController:
     def _stop(self, reason="disarmed"):
         self.armed = False
         self.velocity = ZERO
+        self.gimbal = (0.0, 0.0)
         self.pulse_end = None
         self.active_cmd = reason
         for _ in range(STOP_BURST_COUNT):
@@ -271,6 +322,7 @@ class TeleopController:
         elif self.pulse_end is not None and now >= self.pulse_end:
             self.pulse_end = None
             self.velocity = ZERO
+            self.gimbal = (0.0, 0.0)
             self.active_cmd = "idle"
             self._send()
 
@@ -306,6 +358,20 @@ class TeleopController:
                                           for k, v in zip(ST_FIELDS, values)}
                         self.st_frames += 1
                         self.st_time = self.clock()
+                elif kind == "sp" and isinstance(values, (bytes, bytearray)) and len(values) == SP_TX_SIZE:
+                    try:
+                        _q, yaw_rad, yaw_vel, pitch_rad, pitch_vel = parse_sp_tx_frame(bytes(values))
+                    except ValueError:
+                        continue
+                    with self.changed:
+                        self.sp_telemetry = {
+                            "gimbal_yaw_deg": math.degrees(yaw_rad) if math.isfinite(yaw_rad) else None,
+                            "gimbal_pitch_deg": math.degrees(pitch_rad) if math.isfinite(pitch_rad) else None,
+                            "gimbal_yaw_vel_deg_s": math.degrees(yaw_vel) if math.isfinite(yaw_vel) else None,
+                            "gimbal_pitch_vel_deg_s": math.degrees(pitch_vel) if math.isfinite(pitch_vel) else None,
+                        }
+                        self.sp_frames += 1
+                        self.sp_time = self.clock()
 
     def page_open(self):
         with self.changed:
@@ -332,7 +398,9 @@ class TeleopController:
             action = data.get("action")
             if action not in ("arm", "drive", *STOP_ACTIONS):
                 raise ValueError("invalid action")
-            velocity, manual = drive_input(data, self.max_speed)
+            velocity, manual_drive = drive_input(data, self.max_speed)
+            gimbal, manual_gimbal = gimbal_input(data)
+            manual = manual_drive or manual_gimbal
 
         with self.changed:
             if self.closed:
@@ -355,6 +423,7 @@ class TeleopController:
             elif pulse:
                 self.pulse_end = now + duration
                 self.velocity = velocity
+                self.gimbal = (0.0, 0.0)
                 self.active_cmd = label
                 self._send()
             elif action == "arm":
@@ -362,14 +431,20 @@ class TeleopController:
                 self.watchdog_tripped = False
                 self.pulse_end = None
                 self.velocity = ZERO
+                self.gimbal = (0.0, 0.0)
                 self.active_cmd = "idle"
                 self._send()
             elif self.armed and (self.pulse_end is None or manual or data.get("cancel_pulse")):
                 was_pulse = self.pulse_end is not None
                 self.pulse_end = None
-                self.active_cmd = "drive" if any(velocity) else "idle"
-                if was_pulse or velocity != self.velocity:
+                has_drive = any(velocity)
+                has_gimbal = any(gimbal)
+                self.active_cmd = ("drive+gimbal" if has_drive and has_gimbal else
+                                   "drive" if has_drive else
+                                   "gimbal" if has_gimbal else "idle")
+                if was_pulse or velocity != self.velocity or gimbal != self.gimbal:
                     self.velocity = velocity
+                    self.gimbal = gimbal
                     self._send()
             self.changed.notify_all()
             return self._snapshot(now)
@@ -385,13 +460,19 @@ class TeleopController:
             "armed": self.armed, "client": self.client, "sequence": self.sequence,
             "active_cmd": self.active_cmd, "pulse_remaining_s": max(0, (self.pulse_end or 0) - now),
             "tx_vx": self.tx_velocity[0], "tx_vy": self.tx_velocity[1], "tx_wz": self.tx_velocity[2],
+            "tx_yaw_deg_s": self.tx_gimbal[0], "tx_pitch_rate": self.tx_gimbal[1],
             "tx_flags": self.tx_flags, "tx_frames": self.tx_frames,
             "watchdog_tripped": self.watchdog_tripped, "serial_ok": self.serial_ok,
             "serial_error": self.serial_error, "dry_run": isinstance(self.ser, MockSerial),
             "max_speed": self.max_speed, "rate_hz": self.rate_hz,
             "st_frames": self.st_frames, "telemetry": self.telemetry.copy(),
             "st_age_ms": None if self.st_time is None else (now - self.st_time) * 1000,
+            "sp_frames": self.sp_frames,
+            "sp_age_ms": None if self.sp_time is None else (now - self.sp_time) * 1000,
             **{key: self.telemetry.get(key) for key in ST_FIELDS[:6]},
+            **{key: self.sp_telemetry.get(key) for key in (
+                "gimbal_yaw_deg", "gimbal_pitch_deg", "gimbal_yaw_vel_deg_s", "gimbal_pitch_vel_deg_s"
+            )},
         }
 
 
@@ -517,6 +598,18 @@ class TeleopServer(ThreadingHTTPServer):
             super().server_close()
 
 
+def _detect_lan_ip():
+    import socket
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("10.255.255.255", 1))
+        return sock.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        sock.close()
+
+
 def main():
     args = parse_args()
     signal.signal(signal.SIGTERM, signal.default_int_handler)
@@ -526,7 +619,12 @@ def main():
             if args.dry_run:
                 print("DRY RUN — in-memory serial only")
             print(f"ssh -N -L {port}:127.0.0.1:{port} nuc")
-            print(f"http://127.0.0.1:{port}/?token={server.token}", flush=True)
+            print(f"Local: http://127.0.0.1:{port}/?token={server.token}")
+            if args.bind == "0.0.0.0":
+                lan_ip = _detect_lan_ip()
+                if lan_ip and lan_ip != "127.0.0.1":
+                    print(f"LAN:   http://{lan_ip}:{port}/?token={server.token}")
+            sys.stdout.flush()
             server.serve_forever(poll_interval=0.1)
     except KeyboardInterrupt:
         return 0
@@ -540,11 +638,11 @@ WEB_PAGE = """<!doctype html>
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sentry · Chassis control</title>
+<title>Sentry · Chassis & Gimbal control</title>
 <style>
 :root{color-scheme:dark;--line:#383c42;--muted:#aeb4be;--warn:#ffca71;--bad:#ff8585;--ok:#79e7ab}
 *{box-sizing:border-box}
-body{margin:0 auto;padding:20px;max-width:850px;background:#101114;color:#f6f7f8;font:15px system-ui}
+body{margin:0 auto;padding:20px;max-width:920px;background:#101114;color:#f6f7f8;font:15px system-ui}
 header,.row{display:flex;align-items:center;justify-content:space-between;gap:10px}
 h1{font-size:21px;margin:0}h2,small{font:600 12px system-ui;letter-spacing:.09em;color:var(--muted)}
 h2{margin:0 0 12px;text-transform:uppercase}
@@ -553,34 +651,47 @@ main,.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 #link,main{margin:14px 0}#link{padding:10px 15px;font-weight:650}
 .warn{color:var(--warn)}.bad{color:var(--bad)}.ok{color:var(--ok)}
 button,.key{background:#25282e;color:inherit;border:1px solid #464b54;border-radius:7px;
-  padding:12px 3px;text-align:center;font:600 14px system-ui}
+  padding:12px 3px;text-align:center;font:600 14px system-ui;user-select:none;touch-action:none}
 button{cursor:pointer}button:hover:enabled{border-color:white}button:disabled{cursor:default;opacity:.4}
 #arm,#stop{font-size:19px;padding:17px}#stop{background:#b91f2a;border-color:#ff777d;color:white}
-#keys,#pulses{grid-template-columns:repeat(3,1fr);gap:7px}
-.key{font-size:22px}.key small{display:block;margin-top:4px}
+#keys,#pulses,#gkeys{grid-template-columns:repeat(3,1fr);gap:7px}
+.key{font-size:20px}.key small{display:block;margin-top:4px}
+.gbtn{font-size:18px;padding:10px 3px}.gbtn small{display:block;margin-top:3px}
+.spacer{visibility:hidden}
 .active,.active small{background:#e1e5eb;color:#121316}
-#presets{grid-template-columns:repeat(4,1fr);gap:6px}
-input{width:100%;margin:16px 0 22px;accent-color:#eee}
+#presets,#gpresets{grid-template-columns:repeat(4,1fr);gap:6px}
+input{width:100%;margin:12px 0 16px;accent-color:#eee}
 table{width:100%;border-collapse:collapse;text-align:right}
-td,output,#age,#flags{font:600 15px ui-monospace,monospace;font-variant-numeric:tabular-nums}
+td,output,#age,#sp_age,#flags{font:600 15px ui-monospace,monospace;font-variant-numeric:tabular-nums}
 th,td{padding:8px 0;border-bottom:1px solid var(--line)}
 th{color:var(--muted);font-size:12px}th:first-child{text-align:left}
 p,footer{color:var(--muted);font-size:13px;margin:12px 0 0}
 @media(max-width:670px){body{padding:12px}main{grid-template-columns:1fr}#stop,#arm{font-size:16px}}
 </style>
-<header><h1>Sentry / Chassis</h1><small id="mode">USB CDC</small></header>
+<header><h1>Sentry / Chassis & Gimbal</h1><small id="mode">USB CDC</small></header>
 <div class="row warn" id="link" role="status">Connecting…</div>
 <div class="grid"><button id="arm" disabled>ARM</button><button id="stop">E-STOP (Space)</button></div>
 <main>
-<section><h2>Hold to drive</h2><div id="keys" class="grid"></div>
-<p>Release to idle. Keep zero input for at least 500 ms after ARM with RC off.</p></section>
-<section><div class="row"><h2>Normalized speed</h2><output id="value"></output></div>
+<section><h2>Hold to drive (Chassis)</h2><div id="keys" class="grid"></div>
+<p>WASD / QE · Release to idle. Keep zero input ≥500 ms after ARM with RC off.</p>
+<div class="row" style="margin-top:14px"><h2>Chassis speed</h2><output id="value"></output></div>
 <div id="presets" class="grid"></div>
-<input aria-label="Speed" id="speed" type="range" min="0" max="__CAP__" step="any">
+<input aria-label="Chassis speed" id="speed" type="range" min="0" max="__CAP__" step="any">
 <div class="row"><h2>Calibration</h2><output id="countdown"></output></div>
 <div id="pulses" class="grid"></div></section>
+<section><h2>Hold to aim (Gimbal · Dual-Yaw & Pitch)</h2><div id="gkeys" class="grid"></div>
+<p>Arrow keys (↑↓←→) or IJKL, or hold buttons above. Dual-Yaw auto-follows; Pitch respects hardware limits.</p>
+<div class="row" style="margin-top:14px"><h2>Gimbal yaw speed</h2><output id="gvalue"></output></div>
+<div id="gpresets" class="grid"></div>
+<input aria-label="Gimbal yaw speed" id="gspeed" type="range" min="5" max="120" step="1">
+<div class="row"><h2>Gimbal SP telemetry</h2><span id="sp_age" class="warn">SP —</span></div>
+<table><thead><tr><th>Axis</th><th>Angle (°)</th><th>Vel (°/s)</th><th>TX</th></tr></thead>
+<tbody>
+<tr><th>Yaw</th><td id="gimbal_yaw_deg">—</td><td id="gimbal_yaw_vel_deg_s">—</td><td id="tx_yaw_deg_s">—</td></tr>
+<tr><th>Pitch</th><td id="gimbal_pitch_deg">—</td><td id="gimbal_pitch_vel_deg_s">—</td><td id="tx_pitch_rate">—</td></tr>
+</tbody></table></section>
 </main>
-<section><div class="row"><h2>Motion feedback</h2><span id="age" class="warn">ST —</span></div>
+<section><div class="row"><h2>Chassis motion feedback</h2><span id="age" class="warn">ST —</span></div>
 <table><thead><tr><th>Source</th><th>vx</th><th>vy</th><th>wz</th></tr></thead><tbody id="rows"></tbody></table>
 <p id="flags"></p></section>
 <footer>Switching windows or losing heartbeat disarms control. ARM requests autonomy.
@@ -589,10 +700,16 @@ Board readiness is independent. E-STOP clears SX control only.</footer>
 const $ = id => document.getElementById(id);
 const client = window.crypto?.randomUUID?.() ?? Date.now().toString(36)+'-'+Math.random().toString(36).slice(2);
 const url = path => '/'+path+location.search;
-const held = new Set(), cap = Number($('speed').max);
+const held = new Set(), gheld = new Set(), cap = Number($('speed').max);
 let seq = 0, rendered = 0, armed = false, pending = false, lastReply = performance.now();
 const directions = {q:['CCW',0,0,1], w:['+X',1,0,0], e:['CW',0,0,-1],
                     a:['+Y',0,1,0], s:['-X',-1,0,0], d:['-Y',0,-1,0]};
+const gmap = {ArrowUp:'up', ArrowDown:'down', ArrowLeft:'left', ArrowRight:'right',
+              KeyI:'up', KeyK:'down', KeyJ:'left', KeyL:'right'};
+const glayout = [
+  null, ['up','↑ / I','Pitch UP'], null,
+  ['left','← / J','Yaw Left'], ['down','↓ / K','Pitch DN'], ['right','→ / L','Yaw Right']
+];
 function button(parent, text, click) {
   const el = document.createElement('button');
   el.textContent = text;
@@ -606,10 +723,27 @@ for (const [k,[label]] of Object.entries(directions)) {
   key.innerHTML = k.toUpperCase()+'<small>'+label+'</small>';
   $('keys').append(key);
 }
+for (const item of glayout) {
+  if (!item) {
+    const sp = document.createElement('div'); sp.className = 'spacer'; $('gkeys').append(sp);
+    continue;
+  }
+  const [gk, title, sub] = item;
+  const btn = document.createElement('button');
+  btn.id = 'g_'+gk; btn.className = 'gbtn';
+  btn.innerHTML = title+'<small>'+sub+'</small>';
+  const down = e => { e.preventDefault(); if (!armed) return; gheld.add(gk); drive(); };
+  const up = () => { if (gheld.delete(gk) && armed) drive(); };
+  btn.addEventListener('pointerdown', down);
+  btn.addEventListener('pointerup', up);
+  btn.addEventListener('pointerleave', up);
+  btn.addEventListener('pointercancel', up);
+  $('gkeys').append(btn);
+}
 for (const k of 'wsadqe') {
   const [label,x,y,z] = directions[k];
   button('pulses',label+' 0.5s',()=>{
-    if (!armed || held.size) return;
+    if (!armed || held.size || gheld.size) return;
     const v = Number($('speed').value);
     request('pulse',{vx:x*v, vy:y*v, wz:z*v, duration_s:0.5, label});
   }).disabled = true;
@@ -619,19 +753,37 @@ presets.forEach((v,i)=>button('presets',(i+1)+' ('+v.toFixed(2)+')',()=>speed(v)
 function speed(v) {
   $('speed').value = Math.min(cap,v);
   $('value').textContent = Number($('speed').value).toFixed(3);
-  if (armed && held.size) drive();
+  if (armed && (held.size || gheld.size)) drive();
 }
 $('speed').oninput = () => speed(Number($('speed').value));
 speed(0.20);
+const gpresets = [15,35,60,90];
+gpresets.forEach(v=>button('gpresets',v+'°/s',()=>gspeed(v)));
+function gimbalPitchForYaw(y) {
+  return Math.min(0.55, Math.max(0.10, Number((y / 160).toFixed(2))));
+}
+function gspeed(v) {
+  $('gspeed').value = Math.min(120, Math.max(5, v));
+  const y = Number($('gspeed').value);
+  $('gvalue').textContent = y.toFixed(0)+' °/s · P '+gimbalPitchForYaw(y).toFixed(2);
+  if (armed && gheld.size) drive();
+}
+$('gspeed').oninput = () => gspeed(Number($('gspeed').value));
+gspeed(35);
 for (const [name,label] of [['tx','SX TX'],['cmd','ST cmd'],['real','ST real']]) {
   const row = $('rows').insertRow();
   row.innerHTML = '<th>'+label+'</th>'+['vx','vy','wz'].map(k=>'<td id="'+name+'_'+k+'">—</td>').join('');
 }
 function controls(enabled) {
   armed = enabled;
-  if (!armed) held.clear();
+  if (!armed) { held.clear(); gheld.clear(); }
   for (const k in directions) $(k).classList.toggle('active',held.has(k));
-  for (const b of $('pulses').children) b.disabled = !armed || held.size > 0;
+  for (const gk of ['up','down','left','right']) {
+    const el = $('g_'+gk);
+    el.disabled = !armed;
+    el.classList.toggle('active', gheld.has(gk));
+  }
+  for (const b of $('pulses').children) b.disabled = !armed || held.size > 0 || gheld.size > 0;
   $('arm').textContent = armed ? 'DISARM' : 'ARM';
   if (!armed) $('countdown').textContent = '';
 }
@@ -650,10 +802,15 @@ function render(s) {
   else if (armed) banner('ARMED · '+s.active_cmd,'ok');
   else banner(s.armed ? 'Other client armed' : 'DISARMED','warn');
   $('countdown').textContent = s.pulse_remaining_s > 0 ? s.active_cmd+' '+s.pulse_remaining_s.toFixed(2)+' s' : '';
-  for (const td of document.querySelectorAll('td')) td.textContent = s[td.id]?.toFixed(3) ?? '—';
+  for (const td of document.querySelectorAll('td')) {
+    const v = s[td.id];
+    td.textContent = v == null ? '—' : (td.id.endsWith('_deg') || td.id.endsWith('_deg_s') ? v.toFixed(1) : v.toFixed(3));
+  }
   $('age').textContent = s.st_age_ms == null ? 'ST —' : 'ST '+Math.round(s.st_age_ms)+' ms';
   $('age').className = s.st_age_ms == null || s.st_age_ms > 250 ? 'warn' : '';
-  $('flags').textContent = 'TX 0x'+s.tx_flags.toString(16).padStart(2,'0')+' · '+s.tx_frames+' frames / ST '+s.st_frames+' frames';
+  $('sp_age').textContent = s.sp_age_ms == null ? 'SP —' : 'SP '+Math.round(s.sp_age_ms)+' ms';
+  $('sp_age').className = s.sp_age_ms == null || s.sp_age_ms > 250 ? 'warn' : '';
+  $('flags').textContent = 'TX 0x'+s.tx_flags.toString(16).padStart(2,'0')+' · '+s.tx_frames+' frames / ST '+s.st_frames+' / SP '+s.sp_frames;
 }
 function stop(action='estop', beacon=false) {
   controls(false);
@@ -692,7 +849,16 @@ async function request(path, payload) {
 }
 function drive() {
   controls(armed);
-  if (armed) request('command',{action:'drive',keys:[...held],speed:Number($('speed').value)});
+  if (!armed) return;
+  const gy = Number($('gspeed').value);
+  request('command',{
+    action:'drive',
+    keys:[...held],
+    speed:Number($('speed').value),
+    gimbal_keys:[...gheld],
+    gimbal_yaw_speed:gy,
+    gimbal_pitch_speed:gimbalPitchForYaw(gy)
+  });
 }
 $('arm').onclick = async () => {
   if (armed) return stop('disarm');
@@ -711,12 +877,21 @@ window.addEventListener('keydown',e=>{
     return;
   }
   if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.code in gmap) {
+    e.preventDefault();
+    if (armed) { gheld.add(gmap[e.code]); drive(); }
+    return;
+  }
   const k = e.code.slice(3).toLowerCase();
   if (armed && e.code.startsWith('Key') && directions[k]) {
     e.preventDefault(); held.add(k); drive();
   } else if (/^Digit[1-4]$/.test(e.code)) speed(presets[Number(e.code[5])-1]);
 },true);
 window.addEventListener('keyup',e=>{
+  if (e.code in gmap) {
+    if (gheld.delete(gmap[e.code]) && armed) drive();
+    return;
+  }
   if (held.delete(e.code.slice(3).toLowerCase())) drive();
 });
 window.addEventListener('blur',()=>stop('disarm',true));

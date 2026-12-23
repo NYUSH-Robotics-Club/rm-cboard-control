@@ -200,6 +200,7 @@ def build_sx_frame(
     control_flags: int = 0,
     scan_yaw_rate_deg_s: float = 0.0,
     search_pitch_deg: float = float("nan"),
+    gimbal_pitch_delta: float = 0.0,
 ) -> bytes:
     payload = struct.pack(
         "<2s5fB2f",
@@ -208,7 +209,7 @@ def build_sx_frame(
         vy,
         wz,
         0.0,
-        0.0,
+        gimbal_pitch_delta,
         control_flags & 0xFF,
         scan_yaw_rate_deg_s,
         search_pitch_deg,

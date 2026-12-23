@@ -716,6 +716,11 @@ static void assert_gimbal_stopped(void) {
 static void test_dual_yaw(void) {
  robot = g_robot_config_sentry_swerve;
  DualYawConfig dy = *robot.dual_yaw;
+ dy.enabled = false; /* Exercise standalone Big Yaw mode first. */
+ dy.follow_deadband_deg = 3.0f;
+ dy.follow_hold_deadband_deg = 0.0f; /* Exercise legacy deadband behavior first. */
+ dy.follow_kp_rpm_per_deg = 0.5f;
+ dy.follow_max_rpm = 80.0f;
  robot.dual_yaw = &dy;
  for (uint8_t id = 5; id <= 7; ++id) {
   MotorContext_t *m = &motors[id];
@@ -750,6 +755,8 @@ static void test_dual_yaw(void) {
 
  dy.enabled = true;
  dy.minor_center_ticks = 8190;
+ dy.minor_half_range_deg = 80.0f; /* Synthetic wide range for wrap-around saturation check. */
+ dy.minor_safe_half_range_deg = 0.0f; /* Exercise legacy +10 deg fallback first. */
  minor->angle_raw = 398; /* +400 ticks from center. */
  cmd.yaw_rate = 0;
  sentry_step(cmd, false);
@@ -765,10 +772,10 @@ static void test_dual_yaw(void) {
   sentry_step(cmd, true);
   assert(fabsf(minor->angle_target - minor->angle_raw) < .01f);
  }
- assert(big->pid_inner.target == 0);
+ assert(big->pid_inner.target == 0 && outputs[5] == 0 && big->pid_inner.iout == 0.0f);
  minor->angle_raw = 8140;
  sentry_step(cmd, true);
- assert(big->pid_inner.target == 0);
+ assert(big->pid_inner.target == 0 && outputs[5] == 0);
  minor->angle_raw = 7990;
  sentry_step(cmd, true);
  assert(big->pid_inner.target < 0 && outputs[5] < 0);
@@ -835,7 +842,76 @@ static void test_dual_yaw(void) {
  for (unsigned i = 0; i < 32; ++i) sentry_step(cmd, true);
  assert(g_gimbal_monitor.startup_ready && outputs[6] != 0 && outputs[5] == 0);
  assert(!(g_gimbal_monitor.big_yaw.flags & GIMBAL_MONITOR_CONTROL_ACTIVE));
+ /* Tight minor_safe_half_range_deg cuts off before hard stops and latches
+  * until minor yaw returns inside minor_half_range_deg (no boundary chatter). */
+ dy.minor_center_ticks = 4114;
+ dy.minor_half_range_deg = 9.0f;
+ dy.minor_safe_half_range_deg = 12.5f;
+ dy.minor_ccw_sign = 1;
+ dy.follow_disabled = true;
+ minor->angle_raw = 4114;
+ cmd = (GimbalCmd){.enabled = true, .yaw_rate = 0.0f};
+ for (unsigned i = 0; i < 32; ++i) sentry_step(cmd, true);
+ assert(g_gimbal_monitor.startup_ready);
+ minor->angle_raw = 4405; /* +12.8 deg > 12.5 deg safe cutoff */
+ sentry_step(cmd, true);
+ assert_gimbal_stopped();
+ /* Rebounding slightly inside 12.5 deg (11 deg > 9 deg) must stay latched off. */
+ minor->angle_raw = 4364;
+ for (unsigned i = 0; i < 35; ++i) {
+  sentry_step(cmd, true);
+  assert_gimbal_stopped();
+ }
+ /* Returning inside minor_half_range_deg (8 deg <= 9 deg) allows recovery after 100 ms. */
+ minor->angle_raw = 4296;
+ for (unsigned i = 0; i < 25; ++i) {
+  sentry_step(cmd, true);
+  assert_gimbal_stopped();
+ }
+ sentry_step(cmd, true);
+ assert(g_gimbal_monitor.startup_ready);
  dy.follow_disabled = false;
+
+ /* Wider follow_hold_deadband_deg keeps Big Yaw still for moderate static offset,
+  * active zero-target braking clears integral and opposes coasting speed, and
+  * SX scan stop brakes both axes without accumulating Big-Yaw pullback error. */
+ dy.follow_deadband_deg = 2.0f;
+ dy.follow_hold_deadband_deg = 6.0f;
+ dy.follow_kp_rpm_per_deg = 0.8f;
+ minor->angle_raw = 4205; /* +4.0 deg: inside 6.0 deg hold deadband */
+ big->speed_rpm = 10;
+ big->pid_inner.iout = 3000.0f;
+ sentry_step((GimbalCmd){.enabled = true}, true);
+ assert(big->pid_inner.target == 0.0f && big->pid_inner.iout == 0.0f && outputs[5] < 0);
+ big->speed_rpm = 0;
+ sentry_step((GimbalCmd){.enabled = true}, true);
+ assert(big->pid_inner.target == 0.0f && outputs[5] == 0);
+ /* Invalid hold deadband (< follow_deadband or >= minor_half_range) faults safely. */
+ dy.follow_hold_deadband_deg = 9.0f;
+ sentry_step((GimbalCmd){.enabled = true}, true);
+ assert_gimbal_stopped();
+ dy.follow_hold_deadband_deg = 6.0f;
+ minor->angle_raw = 4114;
+ for (unsigned i = 0; i < 26; ++i) sentry_step((GimbalCmd){.enabled = true}, true);
+ assert(g_gimbal_monitor.startup_ready);
+ /* SX scan cruise followed by STOP_SCAN brakes both axes before latching hold target. */
+ GimbalCmd scan = {.enabled = true, .yaw_rate = 0.1f, .yaw_speed_cap_rpm = 10.0f};
+ minor->angle_raw = 4228; /* +5.0 deg -> enters cruise */
+ sentry_step(scan, true);
+ assert(big->pid_inner.target > 0.0f);
+ big->speed_rpm = 8;
+ sentry_step((GimbalCmd){.enabled = true}, true);
+ assert(big->pid_inner.target == 0.0f && outputs[5] < 0);
+ assert(minor->pid_inner.target == 0.0f);
+ /* Big Yaw coasting during braking must not pull Small Yaw's hold angle backward. */
+ big->angle_raw = (uint16_t)((big->angle_raw + 30) % 8192);
+ sentry_step((GimbalCmd){.enabled = true}, true);
+ assert(minor->pid_inner.target == 0.0f);
+ big->speed_rpm = 0;
+ minor->speed_rpm = 0;
+ for (unsigned i = 0; i < 7; ++i) sentry_step((GimbalCmd){.enabled = true}, true);
+ assert(fabsf(remainderf(minor->angle_target - (float)minor->angle_raw, 8192.0f)) < 1e-4f);
+ assert(big->pid_inner.target == 0.0f && outputs[5] == 0);
 
  /* Pitch safe_angle_max (6165) accepts resting 6155 on startup while clamping commanded
   * targets to angle_max (6135), and faults above safe_angle_max (6166). */
@@ -875,6 +951,8 @@ static void test_dual_yaw(void) {
  dy.follow_disabled = false;
  dy.minor_ccw_sign = 1;
  dy.minor_center_ticks = 4096;
+ dy.minor_half_range_deg = 80.0f;
+ dy.minor_safe_half_range_deg = 0.0f;
  dy.follow_max_rpm = 80.0f;
  minor->angle_raw = 4096;
  big->angle_raw = 6715;

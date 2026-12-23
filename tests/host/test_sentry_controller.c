@@ -168,6 +168,27 @@ int main(void)
     armed = true;
     command(true, 1);
     assert(!output[1] && !output[2] && g_sentry_monitor.align_state == 1);
+    /* Stopping and issuing a new direction aligns directly to the new target
+     * from the held wheel angle without returning to steer_init_ticks first. */
+    command(false, 0);
+    stopped();
+    const uint16_t a_strafe = (uint16_t)((a0 + 8192U - 2048U) % 8192U);
+    const uint16_t b_strafe = (uint16_t)((b0 + 8192U - 2048U) % 8192U);
+    for (unsigned i = 0; i < 2; ++i) {
+        MotorFeedbackEvent d = {.id = 1 + i, .tick_ms = now, .speed = 0, .current = 0};
+        GM6020FeedbackEvent s = {.id = 3 + i, .angle = i ? b_strafe : a_strafe, .tick_ms = now};
+        MsgCenter_Publish(TOPIC_MOTOR_FEEDBACK, &d, sizeof(d));
+        MsgCenter_Publish(TOPIC_GM6020_FEEDBACK, &s, sizeof(s));
+    }
+    MsgCenter_Dispatch();
+    ChassisCmd strafe = {.enabled = true, .vy = 1.0f};
+    for (unsigned k = 0; k < 11; ++k) {
+        MsgCenter_Publish(TOPIC_CHASSIS_CMD, &strafe, sizeof(strafe));
+        MsgCenter_Dispatch();
+        assert(fabsf(remainderf(c->steer_target_angles[0] - a_strafe, 8192.0f)) < 1.0f);
+        assert(fabsf(remainderf(c->steer_target_angles[1] - b_strafe, 8192.0f)) < 1.0f);
+    }
+    assert(g_sentry_monitor.align_state == 2 && output[1] > 0 && output[2] > 0);
     assert(motors[2].motor_id == geometry.modules[0].steer_motor_id);
     motors[2].direction = -1;
     init();

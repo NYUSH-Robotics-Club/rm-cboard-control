@@ -48,9 +48,11 @@ typedef struct {
     bool enabled;                /* 关闭时大 yaw 独立控制，小 yaw 保持零输出。 */
     bool follow_disabled;        /* true 时小 yaw 单独调参，大 yaw 保持零输出而不启动跟随。 */
     uint16_t minor_center_ticks; /* 机械中位，0..8191。 */
-    float minor_half_range_deg;  /* 中位两侧对称软限位，(0, 95] 度。 */
+    float minor_half_range_deg;  /* 中位两侧对称主动软限位，(0, 95] 度。 */
+    float minor_safe_half_range_deg; /* 越界立即断力锁定的安全半行程；0 时兼容沿用 minor_half_range_deg + 10°。 */
     int8_t minor_ccw_sign;       /* 俯视逆时针方向的编码增量符号。 */
     float follow_deadband_deg;
+    float follow_hold_deadband_deg; /* 非巡航态保持/回中死区；0 沿用 follow_deadband_deg，启用须在 [follow_deadband_deg, minor_half_range_deg)。 */
     float follow_kp_rpm_per_deg;
     float follow_max_rpm;
 } DualYawConfig;

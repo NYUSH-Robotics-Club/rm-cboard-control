@@ -12,10 +12,10 @@
 #define SENTRY_FRICTION_L_ID 2U
 #define SENTRY_LOADER_ID 3U
 
-#define SENTRY_STEER_A_ZERO 999.0f   /* 正后舵轮 (-R,0) 粗零点，待下地微调 */
-#define SENTRY_STEER_B_ZERO 6395.0f  /* 正前舵轮 (+R,0) 粗零点，待下地微调 */
+#define SENTRY_STEER_A_ZERO 1030.0f  /* 正后舵轮 (-R,0) 硬对齐零点 (2026-12-22 静采均值 1029.96) */
+#define SENTRY_STEER_B_ZERO 6517.0f  /* 正前舵轮 (+R,0) 硬对齐零点 (2026-12-22 静采均值 6517.00) */
 #define SENTRY_YAW_FORWARD 6715U
-#define SENTRY_SMALL_YAW_CENTER 4096U /* 占位，小yaw接线在线后手动标定中位与限位。 */
+#define SENTRY_SMALL_YAW_CENTER 4114U /* 实测硬限位 3802(右)..4426(左)，受机构遮挡总行程 27.4° (±13.7°) */
 #define SENTRY_PITCH_ZERO 5549.0f     /* 实测 IMU pitch=0.0° 水平编码 */
 #define SENTRY_PITCH_MIN 5495.0f      /* 主动运动下限：实测下限 5449 + 2° 安全余量 */
 #define SENTRY_PITCH_MAX 6135.0f      /* 主动运动上限：实测硬限位 6157 - 1° 安全余量，防顶止挡 */
@@ -33,9 +33,16 @@
 #ifdef SENTRY_STAND_TUNE_SMALL_YAW_ONLY
 #define SENTRY_DUAL_YAW_ENABLED true
 #define SENTRY_DUAL_YAW_FOLLOW_DISABLED true
+/* 隔离整定小 yaw PID 与软限位：温和限幅防止 ±13.7° 窄行程内高速撞挡。 */
+#define SENTRY_SMALL_YAW_OUTER_MAX_RPM 30.0f
+#define SENTRY_SMALL_YAW_INNER_OUT_MAX 6000.0f
+#define SENTRY_SMALL_YAW_INNER_INT_MAX 3000.0f
 #else
-#define SENTRY_DUAL_YAW_ENABLED false
+#define SENTRY_DUAL_YAW_ENABLED true
 #define SENTRY_DUAL_YAW_FOLLOW_DISABLED false
+#define SENTRY_SMALL_YAW_OUTER_MAX_RPM 50.0f
+#define SENTRY_SMALL_YAW_INNER_OUT_MAX 8000.0f
+#define SENTRY_SMALL_YAW_INNER_INT_MAX 4500.0f
 #endif
 
 #define DJI_ADDRESS_MODE(bus, hw, ctrl_mode) \
@@ -64,11 +71,18 @@ static const DualYawConfig s_dual_yaw = {
     .enabled = SENTRY_DUAL_YAW_ENABLED,
     .follow_disabled = SENTRY_DUAL_YAW_FOLLOW_DISABLED,
     .minor_center_ticks = SENTRY_SMALL_YAW_CENTER,
-    .minor_half_range_deg = 80.0f,
+    /* 实测硬限位 ±13.7° (3802..4426)，主动软限位 ±9.0° (3909..4319)，
+     * 越界立即断力线 ±12.5° (3830..4398)，比物理硬限位早 1.2° 切零力矩并防边缘反复重启。 */
+    .minor_half_range_deg = 9.0f,
+    .minor_safe_half_range_deg = 12.5f,
+    /* 实测俯视顺时针转（左->右）时编码器与顶部 IMU yaw 同步减小 -> CCW 编码增大 (+1)。 */
     .minor_ccw_sign = 1,
-    .follow_deadband_deg = 3.0f,
-    .follow_kp_rpm_per_deg = 0.5f,
-    .follow_max_rpm = 80.0f
+    /* 2.0° 内小幅微调仅小 yaw 响应；连续转向超 2.0° 后大 yaw 平滑前馈巡航；
+     * 松手停稳后在 ±6.0° 内直接保持不动，避免大 yaw 为追回小偏角继续蠕动导致枪口回拉。 */
+    .follow_deadband_deg = 2.0f,
+    .follow_hold_deadband_deg = 6.0f,
+    .follow_kp_rpm_per_deg = 0.8f,
+    .follow_max_rpm = 60.0f
 };
 
 static const NavBridgeConfig s_nav_bridge = {
@@ -201,9 +215,10 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
         DJI_GM(CAN_CHANNEL_2, SENTRY_SMALL_YAW_ID, GM6020_COMMAND_VOLTAGE),
         .motor_id = 6, .direction = 1, .role = MOTOR_ROLE_GIMBAL_YAW_MINOR,
         .limits.gm6020 = {.angle_max = 8191.0f, .initial_angle = -1.0f},
+        .feedforward = {.velocity_gain = 100.0f, .bias = 0.0f, .output_max = 3500.0f},
         .yaw_control = &s_yaw_control,
-        .pid_outer = {0.066f, 0.0f, 0.0f, 50.0f, 0.0f},
-        .pid_inner = {180.0f, 5.0f, 0.0f, 10000.0f, 2000.0f}
+        .pid_outer = {0.22f, 0.0f, 0.0f, SENTRY_SMALL_YAW_OUTER_MAX_RPM, 0.0f},
+        .pid_inner = {420.0f, 1100.0f, 0.0f, SENTRY_SMALL_YAW_INNER_OUT_MAX, SENTRY_SMALL_YAW_INNER_INT_MAX}
     },
     {
         DJI_GM_MODE(CAN_CHANNEL_2, SENTRY_PITCH_ID, GM6020_COMMAND_VOLTAGE, SENTRY_PITCH_CTRL_MODE),

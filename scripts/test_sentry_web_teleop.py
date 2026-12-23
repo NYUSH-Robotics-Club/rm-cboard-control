@@ -291,6 +291,27 @@ class ControllerTests(FrameChecks):
             self.assertEqual(state["pulse_remaining_s"], 0)
             self.assert_burst(self.ser.tx_log[before:])
 
+    def test_gimbal_keys_and_stop_scan_and_pitch_rate(self):
+        self.send("arm")
+        state = self.send(gimbal_keys=["left", "up"], gimbal_yaw_speed=40.0, gimbal_pitch_speed=0.25)
+        self.assertEqual(state["active_cmd"], "gimbal")
+        self.assertAlmostEqual(state["tx_yaw_deg_s"], 40.0)
+        self.assertAlmostEqual(state["tx_pitch_rate"], -0.25)
+        vx, vy, wz, yd, pd, flags, scan, _sp = parse_sx_frame(self.ser.tx_log[-1])
+        self.assertEqual((vx, vy, wz, yd), (0.0, 0.0, 0.0, 0.0))
+        self.assertAlmostEqual(pd, -0.25)
+        self.assertEqual(flags, web.SX_FLAG_AUTONOMY | web.SX_FLAG_SCAN_VALID | web.SX_FLAG_SCAN_ENABLED)
+        self.assertAlmostEqual(scan, 40.0)
+        # Releasing gimbal keys sends one STOP_SCAN frame and zeros pitch rate.
+        state = self.send(gimbal_keys=[])
+        self.assertEqual(state["active_cmd"], "idle")
+        _vx, _vy, _wz, _yd, pd2, flags2, scan2, _sp2 = parse_sx_frame(self.ser.tx_log[-1])
+        self.assertEqual(pd2, 0.0)
+        self.assertEqual(flags2, web.SX_FLAG_AUTONOMY | web.SX_FLAG_SCAN_VALID | web.SX_FLAG_STOP_SCAN)
+        self.assertEqual(scan2, 0.0)
+        self.send("estop")
+        self.assert_burst(self.ser.tx_log[-3:])
+
 
 class MemoryServer(web.TeleopServer):
     """Run the same HTTP handlers on in-memory streams when bind is sandboxed."""
