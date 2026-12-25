@@ -58,7 +58,7 @@ static void init(void)
 static void feedback(unsigned omit, uint16_t a)
 {
     for (unsigned i = 0; i < 2; ++i) {
-        MotorFeedbackEvent d = {.id = 1+i, .tick_ms = now, .speed = 300, .current = 25};
+        MotorFeedbackEvent d = {.id = 1+i, .tick_ms = now, .speed = -300, .current = 25};
         GM6020FeedbackEvent s = {.id = 3+i, .angle = i ? (uint16_t)geometry.modules[1].steer_init_ticks : a, .tick_ms = now};
         if (d.id != omit) MsgCenter_Publish(TOPIC_MOTOR_FEEDBACK, &d, sizeof(d));
         if (s.id != omit) MsgCenter_Publish(TOPIC_GM6020_FEEDBACK, &s, sizeof(s));
@@ -115,19 +115,31 @@ int main(void)
             assert(!output[1] && !output[2]);
         }
         command(true, 1);
-        assert(output[1] > 0 && output[2] > 0 && c->current_loop_enabled[0]);
+        assert(output[1] < 0 && output[2] < 0 && c->current_loop_enabled[0]);
         assert(g_sentry_monitor.magic == 0x53454E4DU && !(g_sentry_monitor.seq & 1U));
         assert(g_sentry_monitor.align_state == 2 && !g_sentry_monitor.drive_gated);
-        assert(c->speed_pids[0].target == 6000.0f && c->speed_pids[1].target == 6000.0f);
+        assert(c->speed_pids[0].target == -6000.0f && c->speed_pids[1].target == -6000.0f);
         /* A is 683 ticks (~30 degrees) off target. B remains aligned. */
         feedback(0, (uint16_t)((a0 + 8192U - 683U) % 8192U));
         command(true, 1);
-        assert(fabsf(c->speed_pids[0].target / 6000.0f - .8660254f) < .0002f);
-        assert(c->speed_pids[1].target == 6000.0f && !g_sentry_monitor.drive_gated);
+        assert(g_sentry_monitor.drive_gated && !output[1] && !output[2]);
+        GM6020FeedbackEvent b = {.id = 4, .angle = b0 - 300U, .tick_ms = now};
+        MsgCenter_Publish(TOPIC_GM6020_FEEDBACK, &b, sizeof(b));
+        MsgCenter_Dispatch();
+        command(true, 1);
+        assert(g_sentry_monitor.drive_gated && !output[1] && !output[2]);
+        assert(c->steer_speed_pids[0].target > 0 && c->steer_speed_pids[1].target == 0);
+        /* Equal errors retain the common heading, so cosine scaling can resume. */
+        b.angle = b0 - 683U;
+        MsgCenter_Publish(TOPIC_GM6020_FEEDBACK, &b, sizeof(b));
+        MsgCenter_Dispatch();
+        command(true, 1);
+        assert(fabsf(c->speed_pids[0].target / -6000.0f - .8660254f) < .0002f);
+        assert(c->speed_pids[1].target == c->speed_pids[0].target && !g_sentry_monitor.drive_gated);
         assert(g_sentry_monitor.drive_target_rpm[0] == (int16_t)c->speed_pids[0].target);
         feedback(0, a0);
         /* Only module B is off target. Both drives stop before the steering slew clamp. */
-        GM6020FeedbackEvent b = {.id = 4, .angle = (uint16_t)((b0 + 8192U - 1430U) % 8192U), .tick_ms = now};
+        b.angle = (uint16_t)((b0 + 8192U - 1430U) % 8192U);
         MsgCenter_Publish(TOPIC_GM6020_FEEDBACK, &b, sizeof(b));
         MsgCenter_Dispatch();
         command(true, 1);
@@ -139,6 +151,9 @@ int main(void)
         command(true, 1);
         assert(output[1] && output[2]);
         assert(c->current_pids[0].actual == 25 && fabsf(measured - .05f) < .001f);
+        command(true, -1);
+        assert(c->speed_pids[0].target == 6000.0f && c->speed_pids[1].target == 6000.0f);
+        assert(output[1] > 0 && output[2] > 0);
         command(true, 0);
         assert(!output[1] && !output[2] && !c->current_pids[0].output);
         now += 101;
@@ -161,7 +176,7 @@ int main(void)
     command(false, 0);
     assert(g_sentry_monitor.align_state == 0);
     for (unsigned i = 0; i < 11; ++i) command(true, 1);
-    assert(output[2] > 0);
+    assert(output[2] < 0);
     armed = false;
     command(true, 1);
     stopped();
@@ -188,7 +203,7 @@ int main(void)
         assert(fabsf(remainderf(c->steer_target_angles[0] - a_strafe, 8192.0f)) < 1.0f);
         assert(fabsf(remainderf(c->steer_target_angles[1] - b_strafe, 8192.0f)) < 1.0f);
     }
-    assert(g_sentry_monitor.align_state == 2 && output[1] > 0 && output[2] > 0);
+    assert(g_sentry_monitor.align_state == 2 && output[1] < 0 && output[2] < 0);
     /* Active zero-RPM braking on armed neutral release (enabled=false, active_brake=true):
      * opposes spinning wheels with pure proportional brake current, holds steer angles,
      * drops to zero after settling <= 30 RPM for 60 ms, and immediately zeroes on disarm. */
@@ -207,10 +222,14 @@ int main(void)
     /* Hard disarm (active_brake=false) immediately cuts braking current to 0. */
     command(false, 0);
     stopped();
+    GM6020FeedbackEvent lag = {.id = 4, .angle = b_strafe + 60U, .tick_ms = now};
+    MsgCenter_Publish(TOPIC_GM6020_FEEDBACK, &lag, sizeof(lag));
+    MsgCenter_Dispatch();
     /* Re-enter active brake and verify automatic settle cut-off after 60 ms at <= 30 RPM. */
     MsgCenter_Publish(TOPIC_CHASSIS_CMD, &brake_cmd, sizeof(brake_cmd));
     MsgCenter_Dispatch();
     assert(output[1] < 0 && output[2] < 0);
+    assert(c->steer_target_angles[0] == a_strafe + 30 && c->steer_target_angles[1] == b_strafe + 30);
     for (unsigned i = 0; i < 2; ++i) {
         MotorFeedbackEvent d = {.id = 1 + i, .tick_ms = now, .speed = 10, .current = 0};
         MsgCenter_Publish(TOPIC_MOTOR_FEEDBACK, &d, sizeof(d));

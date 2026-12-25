@@ -25,6 +25,40 @@ static void expect_zero(const ChassisKinematicsOutput *o)
     assert(o->drive_count == 0 && o->steer_count == 0);
     for (unsigned i=0; i<4; ++i) near(o->drive_speed[i], 0);
 }
+static void test_paired_steering(void)
+{
+    const SwerveChassisConfig *cfg = g_robot_config_sentry_swerve.swerve;
+    const ChassisStrategy *strategy = SwerveChassisStrategy_Get();
+    const float a = cfg->modules[0].steer_init_ticks, b = cfg->modules[1].steer_init_ticks;
+    assert(a == 5143 && b == 2404);
+    ChassisKinematicsInput in = {.swerve = cfg, .max_drive_speed = cfg->drive_max_rpm,
+        .steer_feedback_valid = {true, true}, .steer_current_ticks = {5143, 6500}};
+    ChassisKinematicsOutput out;
+    /* Start with co-directed eccentricities, sweep both encoder wraps, then
+     * alternate spin and translation across the independent flip boundary. */
+    for (int i = 0; i < 720; ++i) {
+        float angle = (float)i * 0.01745329252f;
+        in.vx = .5f * cosf(angle);
+        in.vy = .5f * sinf(angle);
+        in.spin_mode = i >= 360;
+        in.wz = i % 2 ? .6f : -.6f;
+        assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
+        near(remainderf((out.steer_angle[0] - a) - (out.steer_angle[1] - b), 8192), 0);
+        float x, y, z;
+        assert(SwerveChassis_EstimateBodyVelocity(cfg, out.drive_speed, out.steer_angle, &x, &y, &z));
+        near(x, in.vx); near(y, in.vy);
+        near(z, fabsf(in.vx) > 1e-6f ? 0 : in.wz);
+        for (unsigned j = 0; j < 2; ++j)
+            in.steer_current_ticks[j] = fmodf(out.steer_angle[j] + (j ? 8191 : 1), 8192);
+    }
+    /* At exactly cancelling lateral and spin speeds one wheel is stationary. */
+    in.vx = 0; in.vy = .5f; in.wz = .6f;
+    assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
+    near(out.drive_speed[0], 0);
+    near(fabsf(out.drive_speed[1]), 6000);
+    near(remainderf((out.steer_angle[0] - a) - (out.steer_angle[1] - b), 8192), 0);
+}
+
 static void test_swerve(void)
 {
     SwerveChassisConfig cfg = *g_robot_config_sentry_swerve.swerve;
@@ -44,24 +78,24 @@ static void test_swerve(void)
     assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
     assert(out.drive_count == 2 && out.steer_count == 2);
     near(out.drive_speed[0], 0); near(out.steer_angle[1], 6530);
-    /* Zero speed with valid steer feedback holds the current steer angle. */
+    /* Zero speed holds the circular midpoint of the two relative headings. */
     in.steer_feedback_valid[0] = true; in.steer_current_ticks[0] = 3333;
     in.steer_feedback_valid[1] = true; in.steer_current_ticks[1] = 7777;
     assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
-    near(out.drive_speed[0], 0); near(out.steer_angle[0], 3333); near(out.steer_angle[1], 7777);
+    near(out.drive_speed[0], 0); near(out.steer_angle[0], 1084 + 1748); near(out.steer_angle[1], 86);
     in.steer_feedback_valid[0] = false; in.steer_feedback_valid[1] = false;
     in.vx = -1;
     assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
     near(out.drive_speed[1], -3000); near(out.steer_angle[0], 1084);
-    /* Each module independently takes the shortest <=90 deg path on translation. */
+    /* Opposite feedback must never cause a single-module flip. */
     in.steer_feedback_valid[0] = true;
     in.steer_current_ticks[0] = 5180;
     in.steer_feedback_valid[1] = true;
     in.steer_current_ticks[1] = 6530;
     assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
     near(out.drive_speed[0], 3000); near(out.steer_angle[0], 5180);
-    near(out.drive_speed[1], -3000); near(out.steer_angle[1], 6530);
-    /* Pure spin also uses per-module 180 deg shortest-arc flip. */
+    near(out.drive_speed[1], 3000); near(out.steer_angle[1], 2434);
+    /* Both modules take the same relative tangent, with opposite rolling speeds. */
     in.vx = 0; in.vy = 0; in.wz = 1;
     in.steer_current_ticks[0] = (float)((1084 + 2048 + 4096) % 8192);
     in.steer_current_ticks[1] = (float)((6530 - 2048) % 8192);
@@ -80,7 +114,7 @@ static void test_swerve(void)
     near(x, 0); near(y, 1); near(z, 0);
     in.wz = -2;
     assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
-    near(out.drive_speed[0], -2500); near(out.steer_angle[1], 4482);
+    near(out.drive_speed[0], -2500); near(out.steer_angle[1], 386);
     assert(SwerveChassis_EstimateBodyVelocity(&cfg, out.drive_speed, out.steer_angle, &x, &y, &z));
     near(x, 0); near(y, 0); near(z, -1);
     in.spin_mode = true;
@@ -92,8 +126,8 @@ static void test_swerve(void)
     cfg.enable_spin_translate_mix = true;
     in.vx = 0; in.vy = 0; in.wz = 1;
     assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
-    near(out.steer_angle[0], 1084 + 2048); near(out.steer_angle[1], 6530 - 2048);
-    near(out.drive_speed[0], 2500); near(out.drive_speed[1], 2500);
+    near(out.steer_angle[0], 1084 + 2048); near(out.steer_angle[1], 386);
+    near(out.drive_speed[0], 2500); near(out.drive_speed[1], -2500);
     assert(SwerveChassis_EstimateBodyVelocity(&cfg, out.drive_speed, out.steer_angle, &x, &y, &z));
     near(x, 0); near(y, 0); near(z, 1);
 
@@ -105,12 +139,12 @@ static void test_swerve(void)
     assert(SwerveChassis_EstimateBodyVelocity(&cfg, out.drive_speed, out.steer_angle, &x, &y, &z));
     near(x, 0); near(y, .55f * 1000 / 4150); near(z, 1000.0f / 4150);
 
-    /* In spin_mode, translation keeps priority up to 1.0 while remaining headroom drives spin. */
+    /* Longitudinal translation cancels spin, without scaling down translation. */
     cfg.spin_translate_scale = 1.0f;
     in.spin_mode = true; in.vx = 0.6f; in.vy = 0; in.wz = 1.0f; in.max_drive_speed = 3000;
     assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
     assert(SwerveChassis_EstimateBodyVelocity(&cfg, out.drive_speed, out.steer_angle, &x, &y, &z));
-    near(x, 0.6f); near(y, 0.0f); assert(z > 0.45f);
+    near(x, 0.6f); near(y, 0.0f); near(z, 0);
     cfg.spin_translate_scale = 0.55f;
 
     /* A reversed target adds a full turn and can round up to 16384. */
@@ -155,6 +189,7 @@ static void test_swerve(void)
 int main(void)
 {
     test_swerve();
+    test_paired_steering();
     const ChassisStrategy *mecanum = MecanumChassisStrategy_Get();
     ChassisKinematicsInput in = {.vx=1, .max_drive_speed=100};
     ChassisKinematicsOutput out;

@@ -122,7 +122,7 @@ int main(void)
         assert(m->can_tx_id == (gm ? 0x1FF : 0x200));
         assert(m->type == (gm ? MOTOR_TYPE_GM6020 : id == 10 ? MOTOR_TYPE_M2006 : MOTOR_TYPE_M3508));
         if (gm) assert(m->protocol.dji.gm6020_mode == GM6020_COMMAND_VOLTAGE);
-        assert(m->direction == (id == 9 ? -1 : 1));
+        assert(m->direction == ((id == 1 || id == 2 || id == 9) ? -1 : 1));
         assert(m->protocol.dji.invert_command == (id == 5));
         if (id >= 8) {
             assert(m->limits.m3508.speed_limit == 10000.0f);

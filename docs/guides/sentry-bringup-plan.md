@@ -7,7 +7,7 @@
 ## 零、当前基线与上电前准备
 
 - **已有控制基线**：
-  - 底盘双舵轮逆运动学、180° 就近反转、45° 驱动门控、余弦降速、架空粗零点与舵向/驱动 PID（舵向内环已预留地面裕度 `output_max=15000, integral_max=3000`）。
+  - 底盘双舵轮逆运动学、偏心反向的成对翻转、同步偏差与 45° 驱动门控、余弦降速、架空粗零点与舵向/驱动 PID（舵向内环已预留地面裕度 `output_max=15000, integral_max=3000`）。
   - 大 Yaw（`CAN1 0x207`）适配层指令反相（`protocol.dji.invert_command = true`）、串级 PID + 速度前馈 + 急停/换向/变速验证基线。
   - Pitch（`CAN2 0x206`）四连杆 12 点双向负载前馈（`PitchControl_Load`）、串级 PID + 速度前馈，以及分离的启动安全包络（`[5475, 6165]`）与主动工作限位（`[5495, 6135]`）。
   - 原生 `SP` 四元数视觉协议（43B `GimbalToVision` 回传 + 29B `VisionToGimbal` 世界系绝对角与速度前馈接收，与 `nyush-rm-vision/configs/sentry.yaml` 和 `scripts/sentry_bridge.py` 字节对齐）、`100 ms` 视觉超时、BMI088 采样健康校验、v3 三轴监控（`GimbalMonitor` 272B）与单小 Yaw 隔离调试宏 `SENTRY_STAND_TUNE_SMALL_YAW_ONLY`。
@@ -25,7 +25,7 @@
 ### 1.2 舵轮零点标定（支持两种方式，推荐先硬对齐再视需要软件复核）
 - **方式 A（推荐优先）：手工刚性直梁硬对齐**
   1. 保持 CAN 未解锁（电机零力矩）。
-  2. 用一根刚性直尺或铝型材直梁紧贴两只主动舵轮轮面（或贴齐底盘定位基准面），手工将两舵轮机械硬对齐至彼此共线，且严格平行于两只从动全向轮的滚动方向（底盘 FLU `+X = A→B`，A 在正后 `(-R,0)`，B 在正前 `(+R,0)`）。
+  2. 用一根刚性直尺或铝型材直梁紧贴两只主动舵轮轮面（或贴齐底盘定位基准面），手工确认两侧轴心到轮心的偏心向量相反，轮面严格平行于两只从动全向轮的滚动方向（底盘 FLU `+X = A→B`，A 在正后 `(-R,0)`，B 在正前 `(+R,0)`）。
   3. 在保持直梁贴紧不松动的状态下，运行只读探针静采 2~3 秒：
      ```bash
      python3 tools/can_calibrate.py --robot sentry_swerve --with-imu --mode watch --duration 0 --json > steer_zero.jsonl
@@ -40,7 +40,7 @@
 
 ### 1.3 下地动态验证与混控开启
 - 配合遥控器或 [sentry_web_teleop.py](../../scripts/sentry_web_teleop.py) 验证低速直行、横移、纯小陀螺及急停/重连安全性。
-- 确认纯平移与纯旋转均不搓胎、不震荡后，再将 `g_swerve_sentry.enable_spin_translate_mix` 切换为 `true` 联调边转边走；若地面急启停出现打滑或扭尾，在 `sentry_controller.c` 补加可配置驱动加速度斜坡。
+- 确认纯平移与纯旋转均不搓胎、不震荡后，再验证横移叠加自转以及前后平移优先时取消自转；若地面急启停出现打滑或扭尾，在 `sentry_controller.c` 补加可配置驱动加速度斜坡。
 
 **退出标准**：直行无明显跑偏、急停平稳、舵轮无高频啸叫、Drive A/B 稳态电流对称且温升正常。
 

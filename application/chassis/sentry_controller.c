@@ -165,22 +165,28 @@ void ChassisController_Stop(ChassisController *c)
     publish_monitor(c, BspTime_NowMs(), NULL, fault);
 }
 
+static bool compute_targets(const ChassisController *c, const ChassisCmd *cmd,
+                            ChassisKinematicsOutput *out)
+{
+    ChassisKinematicsInput in = {
+        .vx = cmd->vx, .vy = cmd->vy, .wz = cmd->wz,
+        .spin_mode = cmd->spin_mode, .swerve = s_swerve, .max_drive_speed = s_max_rpm
+    };
+    for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
+        in.steer_current_ticks[i] = c->steer_feedbacks[i].angle;
+        in.steer_feedback_valid[i] = c->steer_feedback_seen[i];
+    }
+    return SwerveChassisStrategy_Get()->compute(&in, out) == ROBOT_STATUS_OK;
+}
+
 void ChassisController_Update(ChassisController *c, SensorData *sensor)
 {
     (void)sensor;
     if (!c) return;
     c->running = false;
     if (!s_config_valid || !s_last_cmd.enabled) return;
-    ChassisKinematicsInput in = {
-        .vx = s_last_cmd.vx, .vy = s_last_cmd.vy, .wz = s_last_cmd.wz,
-        .spin_mode = s_last_cmd.spin_mode, .swerve = s_swerve, .max_drive_speed = s_max_rpm
-    };
-    for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
-        in.steer_current_ticks[i] = c->steer_feedbacks[i].angle;
-        in.steer_feedback_valid[i] = c->steer_feedback_seen[i];
-    }
     ChassisKinematicsOutput out;
-    if (SwerveChassisStrategy_Get()->compute(&in, &out) != ROBOT_STATUS_OK) return;
+    if (!compute_targets(c, &s_last_cmd, &out)) return;
     for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
         c->target_speeds[i] = out.drive_speed[i] * s_drive[i]->direction;
         c->steer_target_angles[i] = out.steer_angle[i];
@@ -244,12 +250,15 @@ static bool apply_active_brake(ChassisController *c, uint32_t now)
     }
     if (!s_braking) {
         if (!moving) return false;
+        /* 按零速指令锁定共同舵向，避免把松手瞬间的两轮偏差固化到制动目标。 */
+        ChassisKinematicsOutput hold;
+        if (!compute_targets(c, &(ChassisCmd){0}, &hold)) return false;
         s_braking = true;
         s_brake_start_ms = now;
         s_brake_settled_seen = false;
         for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
             reset_drive(c, i);
-            s_brake_hold_steer[i] = (float)c->steer_feedbacks[i].angle;
+            s_brake_hold_steer[i] = hold.steer_angle[i];
         }
     }
     if ((uint32_t)(now - s_brake_start_ms) >= CHASSIS_BRAKE_MAX_MS) {
@@ -335,6 +344,10 @@ void ChassisController_ComputeCurrents(ChassisController *c, uint32_t now)
         errors[i] = remainderf(c->steer_target_angles[i] - c->steer_feedbacks[i].angle, 8192.0f);
         if (fabsf(errors[i]) > s_swerve->steer_drive_gate_deg * TICKS_PER_DEG) gated = true;
     }
+    /* 即使各自都在 45° 内，舵向不同步时也要先重新对齐，再允许两轮驱动。 */
+    bool out_of_sync = fabsf(remainderf(errors[0] - errors[1], 8192.0f)) >
+                       s_swerve->steer_alignment_threshold_ticks;
+    if (out_of_sync) gated = true;
     for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
         uint8_t drive = s_drive[i]->motor_id, steer = s_steer[i]->motor_id;
         Motor_Feedback *d = &c->motor_feedbacks[i], *s = &c->steer_feedbacks[i];
@@ -350,6 +363,9 @@ void ChassisController_ComputeCurrents(ChassisController *c, uint32_t now)
             c->output_currents[i] = (int16_t)clamp(current, MotorDriver_GetCommandLimit(drive));
         }
         float error = errors[i];
+        /* 同向转舵时让领先轮以零速等候；相向收敛时两轮都继续纠偏。 */
+        if (out_of_sync && errors[0] * errors[1] > 0 && fabsf(error) < fabsf(errors[1U - i]))
+            error = 0;
         float rpm = 0;
         if (fabsf(error) <= s_swerve->steer_deadband_deg * TICKS_PER_DEG) {
             PID_Reset(&c->steer_pids[i]);

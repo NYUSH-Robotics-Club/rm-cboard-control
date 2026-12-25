@@ -30,15 +30,17 @@ static bool valid_config(const SwerveChassisConfig *c)
         !c->steer_alignment_stable_cycles || !positive(c->spin_translate_scale) ||
         c->spin_translate_scale > 1.5f) return false;
 
+    /* A/B 位于车体 X 轴两端，切向必须沿相反的 Y 方向。 */
+    if (fabsf(c->modules[0].spin_tangent_offset_ticks) != 2048.0f ||
+        c->modules[1].spin_tangent_offset_ticks != -c->modules[0].spin_tangent_offset_ticks)
+        return false;
     bool used[16] = {false};
     for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
         const SwerveModuleConfig *m = &c->modules[i];
         if (m->drive_motor_id >= 16 || m->steer_motor_id >= 16 ||
             m->drive_motor_id == m->steer_motor_id ||
             used[m->drive_motor_id] || used[m->steer_motor_id] ||
-            !valid_ticks(m->steer_init_ticks) || fabsf(m->spin_drive_sign) != 1 ||
-            !(fabsf(m->spin_tangent_offset_ticks) > 0 &&
-              fabsf(m->spin_tangent_offset_ticks) <= 4096)) return false;
+            !valid_ticks(m->steer_init_ticks) || fabsf(m->spin_drive_sign) != 1) return false;
         used[m->drive_motor_id] = used[m->steer_motor_id] = true;
     }
     return true;
@@ -51,11 +53,15 @@ static float wrap(float ticks)
     return ticks;
 }
 
-static bool reverse_closer(const ChassisKinematicsInput *in, unsigned i, float offset)
+/* 零点已标定为偏心反向。取相对零点的圆周中点，跨编码器零位也只选一次方向。 */
+static float pair_heading(const ChassisKinematicsInput *in)
 {
-    float init = in->swerve->modules[i].steer_init_ticks;
-    float current = in->steer_feedback_valid[i] ? in->steer_current_ticks[i] : init;
-    return fabsf(remainderf(init + offset - current, 8192.0f)) > 2048.0f;
+    float delta[2];
+    for (unsigned i = 0; i < 2; ++i)
+        delta[i] = in->steer_current_ticks[i] - in->swerve->modules[i].steer_init_ticks;
+    if (!in->steer_feedback_valid[0]) return in->steer_feedback_valid[1] ? delta[1] : 0;
+    if (!in->steer_feedback_valid[1]) return delta[0];
+    return delta[0] + 0.5f * remainderf(delta[1] - delta[0], 8192.0f);
 }
 
 static RobotStatus compute(const ChassisKinematicsInput *in, ChassisKinematicsOutput *out)
@@ -70,61 +76,46 @@ static RobotStatus compute(const ChassisKinematicsInput *in, ChassisKinematicsOu
 
     float mag = hypotf(in->vx, in->vy);
     if (!isfinite(mag)) return ROBOT_STATUS_INVALID_ARGUMENT;
-    float spin = fmaxf(-1, fminf(1, in->wz)) * c->spin_drive_rpm;
-    bool mix = c->enable_spin_translate_mix && (in->spin_mode || fabsf(in->wz) > 0.05f);
-    bool tangent = in->spin_mode ? mag <= c->spin_to_translate_deadband : fabsf(in->wz) > 0.1f;
-    ChassisKinematicsOutput result = {.drive_count = SWERVE_MODULE_COUNT,
-                                       .steer_count = SWERVE_MODULE_COUNT};
-    float peak = 0;
-    for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
+    for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i)
         if (in->steer_feedback_valid[i] && !valid_ticks(in->steer_current_ticks[i]))
             return ROBOT_STATUS_INVALID_ARGUMENT;
-        const SwerveModuleConfig *m = &c->modules[i];
-        float offset = 0, rpm = 0;
-        bool has_target = false;
-        if (!mix && tangent) {
-            offset = m->spin_tangent_offset_ticks;
-            rpm = spin * m->spin_drive_sign;
-            if (rpm != 0.0f) {
-                has_target = true;
-                if (reverse_closer(in, i, offset)) {
-                    offset += 4096.0f;
-                    rpm = -rpm;
-                }
-            }
-        } else if (mix || mag >= c->vel_deadband) {
-            float x = in->vx, y = in->vy;
-            if (mix) {
-                float scale = mag < c->vel_deadband ? 0 : c->spin_translate_scale;
-                float tangent_rad = m->spin_tangent_offset_ticks * c->steer_ccw_sign / TICKS_PER_RAD;
-                float spin_norm = spin * m->spin_drive_sign / c->drive_max_rpm;
-                if (in->spin_mode && scale > 0.0f) {
-                    /* 小陀螺边转边走时优先保证平移速度与普通模式一致，剩余轮速裕度分配给自转。 */
-                    float tx_mag = fminf(1.0f, mag * scale);
-                    float max_spin = fmaxf(0.25f, 1.0f - tx_mag);
-                    spin_norm = fmaxf(-max_spin, fminf(spin_norm, max_spin));
-                }
-                x = x * scale + cosf(tangent_rad) * spin_norm;
-                y = y * scale + sinf(tangent_rad) * spin_norm;
-            }
-            rpm = hypotf(x, y) * c->drive_max_rpm;
-            if (!isfinite(rpm)) return ROBOT_STATUS_INVALID_ARGUMENT;
-            if (rpm > 0) {
-                has_target = true;
-                offset = atan2f(y, x) * TICKS_PER_RAD * c->steer_ccw_sign;
-                /* 每只舵轮独立选择 ±90° 最短路径，避免从旋转切平移或停启时绕 180°。 */
-                if (reverse_closer(in, i, offset)) {
-                    offset += 4096.0f;
-                    rpm = -rpm;
-                }
-            }
+
+    ChassisKinematicsOutput result = {.drive_count = SWERVE_MODULE_COUNT,
+                                       .steer_count = SWERVE_MODULE_COUNT};
+    float current = pair_heading(in);
+    float offset = current;
+    bool translate = mag >= c->vel_deadband && mag > 0;
+    bool mix = c->enable_spin_translate_mix;
+    bool rotate = mix ? (in->spin_mode || fabsf(in->wz) > 0.05f)
+                      : (in->spin_mode ? mag <= c->spin_to_translate_deadband : fabsf(in->wz) > 0.1f);
+    /* 两轮平行时，前后平移与自转无法共存。平移优先，仅容忍坐标旋转的浮点残差。 */
+    if (translate && fabsf(in->vx) > 1e-6f) rotate = false;
+    if (rotate && in->wz != 0) {
+        float lateral = mix && translate ? in->vy * c->spin_translate_scale : 0;
+        float spin = fmaxf(-1, fminf(1, in->wz)) * c->spin_drive_rpm;
+        if (in->spin_mode && lateral != 0) {
+            float cap = fmaxf(0.25f, 1.0f - fabsf(lateral)) * c->drive_max_rpm;
+            spin = fmaxf(-cap, fminf(cap, spin));
         }
-        /* 零速指令且存在有效舵向反馈时保持原位，不强行回零点。 */
-        result.steer_angle[i] = (!has_target && in->steer_feedback_valid[i])
-            ? in->steer_current_ticks[i]
-            : wrap(m->steer_init_ticks + offset);
-        result.drive_speed[i] = rpm;
-        peak = fmaxf(peak, fabsf(rpm));
+        /* 共用 A 的切向，B 的反向切线由有符号轮速表示，零速轮也保持同一舵向。 */
+        offset = c->modules[0].spin_tangent_offset_ticks;
+        float along = lateral * c->drive_max_rpm * c->steer_ccw_sign * offset / 2048.0f;
+        result.drive_speed[0] = along + spin * c->modules[0].spin_drive_sign;
+        result.drive_speed[1] = along - spin * c->modules[1].spin_drive_sign;
+    } else if (translate) {
+        offset = atan2f(in->vy, in->vx) * TICKS_PER_RAD * c->steer_ccw_sign;
+        result.drive_speed[0] = result.drive_speed[1] = mag * c->drive_max_rpm;
+    }
+
+    /* 只能整对翻转，独立翻转任一轮都会令偏心向量同向。 */
+    bool reverse = fabsf(remainderf(offset - current, 8192.0f)) > 2048.0f;
+    if (reverse) offset += 4096.0f;
+    float peak = 0;
+    for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
+        if (!isfinite(result.drive_speed[i])) return ROBOT_STATUS_INVALID_ARGUMENT;
+        if (reverse) result.drive_speed[i] = -result.drive_speed[i];
+        result.steer_angle[i] = wrap(c->modules[i].steer_init_ticks + offset);
+        peak = fmaxf(peak, fabsf(result.drive_speed[i]));
     }
     float limit = fminf(in->max_drive_speed, c->drive_max_rpm);
     if (peak > limit) {

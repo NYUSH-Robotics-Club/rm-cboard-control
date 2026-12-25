@@ -12,8 +12,8 @@
 #define SENTRY_FRICTION_L_ID 2U
 #define SENTRY_LOADER_ID 3U
 
-#define SENTRY_STEER_A_ZERO 1047.0f  /* 正后舵轮 (-R,0) 零点 (1030 +17 ticks 静态平行度闭环微调) */
-#define SENTRY_STEER_B_ZERO 6500.0f  /* 正前舵轮 (+R,0) 零点 (6517 -17 ticks 静态平行度闭环微调，保持中位航向不变) */
+#define SENTRY_STEER_A_ZERO 5143.0f  /* 正后舵轮 (-R,0) 零点：平行度微调值 1047 + 半圈 4096 ticks。 */
+#define SENTRY_STEER_B_ZERO 2404.0f  /* A=5143、B=6500 时偏心同向，B 减半圈使轴到轮的向量反向。 */
 #define SENTRY_YAW_FORWARD 6647U     /* 2026-12-23 5 朝向 IMU 速度积分闭环标定（由 6715 微调 -68 ticks / -3.0°） */
 #define SENTRY_SMALL_YAW_CENTER 4114U /* 实测硬限位 3802(右)..4426(左)，受机构遮挡总行程 27.4° (±13.7°) */
 #define SENTRY_PITCH_ZERO 5549.0f     /* 实测 IMU pitch=0.0° 水平编码 */
@@ -192,7 +192,7 @@ static const YawControlConfig s_minor_yaw_control = {
 static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
     {
         DJI_M(CAN_CHANNEL_1, SENTRY_DRIVE_A_ID),
-        .motor_id = 1, .direction = 1,
+        .motor_id = 1, .direction = -1, /* 与 A 轮舵向零点的半圈偏移配对。 */
         .type = MOTOR_TYPE_M3508, .role = MOTOR_ROLE_CHASSIS_DRIVE,
         .limits.m3508.speed_limit = 6000.0f,
         .pid_outer = {12.0f, 35.0f, 0.0f, 12000.0f, 4000.0f},
@@ -200,7 +200,7 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
     },
     {
         DJI_M(CAN_CHANNEL_1, SENTRY_DRIVE_B_ID),
-        .motor_id = 2, .direction = 1,
+        .motor_id = 2, .direction = -1, /* 与 B 轮舵向零点的半圈偏移配对。 */
         .type = MOTOR_TYPE_M3508, .role = MOTOR_ROLE_CHASSIS_DRIVE,
         .limits.m3508.speed_limit = 6000.0f,
         .pid_outer = {12.0f, 35.0f, 0.0f, 12000.0f, 4000.0f},
