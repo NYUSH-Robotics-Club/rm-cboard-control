@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 import warnings
@@ -35,6 +36,19 @@ def wait_until(predicate, timeout=1.0):
 
 
 class OptionsTests(unittest.TestCase):
+    def test_auto_port_excludes_debug_probes_even_when_only_usb_device(self):
+        board = SimpleNamespace(device="/dev/ttyACM1", vid=0x0483, pid=0x5740)
+        for description, vid, pid in (("", 0x0483, 0x374B), ("STM32 STLink", None, None),
+                                      ("ST-LINK", None, None), ("J-Link", None, None)):
+            probe = SimpleNamespace(device="/dev/ttyACM0", description=description, vid=vid, pid=pid)
+            with self.subTest(probe=probe), patch("sentry_bridge.list_serial_ports") as ports:
+                ports.return_value = [probe]
+                with self.assertRaisesRegex(RuntimeError, "No likely MCU"):
+                    web.find_default_port()
+                self.assertEqual(web.find_default_port(probe.device), probe.device)
+                ports.return_value = [probe, board]
+                self.assertEqual(web.find_default_port("auto"), board.device)
+
     def test_defaults_and_boundaries(self):
         args = web.parse_args([])
         self.assertEqual((args.bind, args.web_port, args.baud), ("127.0.0.1", 8765, 115200))

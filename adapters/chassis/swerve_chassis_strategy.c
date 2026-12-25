@@ -88,9 +88,26 @@ static RobotStatus compute(const ChassisKinematicsInput *in, ChassisKinematicsOu
     bool mix = c->enable_spin_translate_mix;
     bool rotate = mix ? (in->spin_mode || fabsf(in->wz) > 0.05f)
                       : (in->spin_mode ? mag <= c->spin_to_translate_deadband : fabsf(in->wz) > 0.1f);
-    /* 两轮平行时，前后平移与自转无法共存。平移优先，仅容忍坐标旋转的浮点残差。 */
-    if (translate && fabsf(in->vx) > 1e-6f) rotate = false;
-    if (rotate && in->wz != 0) {
+    bool longitudinal = translate && fabsf(in->vx) > 1e-6f;
+    /* 普通转弯叠加各自的切向速度。小陀螺和禁用混合的配置仍沿用平移优先。 */
+    bool turn = longitudinal && rotate && mix && !in->spin_mode;
+    if (turn) {
+        float scale = c->spin_translate_scale * c->drive_max_rpm;
+        float x = in->vx * scale;
+        float spin = fmaxf(-1, fminf(1, in->wz)) * c->spin_drive_rpm;
+        for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
+            const SwerveModuleConfig *m = &c->modules[i];
+            /* 切线为 ±Y，先在转子 RPM 单位下合成，再求舵角与轮速。 */
+            float tangent = c->steer_ccw_sign * m->spin_tangent_offset_ticks / 2048.0f;
+            float y = in->vy * scale + spin * m->spin_drive_sign * tangent;
+            float heading = atan2f(y, x) * TICKS_PER_RAD * c->steer_ccw_sign;
+            float actual = in->steer_feedback_valid[i]
+                         ? in->steer_current_ticks[i] - m->steer_init_ticks : current;
+            bool flip = fabsf(remainderf(heading - actual, 8192.0f)) > 2048.0f;
+            result.steer_angle[i] = wrap(m->steer_init_ticks + heading + (flip ? 4096.0f : 0));
+            result.drive_speed[i] = (flip ? -1.0f : 1.0f) * hypotf(x, y);
+        }
+    } else if (!longitudinal && rotate && in->wz != 0) {
         float lateral = mix && translate ? in->vy * c->spin_translate_scale : 0;
         float spin = fmaxf(-1, fminf(1, in->wz)) * c->spin_drive_rpm;
         if (in->spin_mode && lateral != 0) {
@@ -107,14 +124,16 @@ static RobotStatus compute(const ChassisKinematicsInput *in, ChassisKinematicsOu
         result.drive_speed[0] = result.drive_speed[1] = mag * c->drive_max_rpm;
     }
 
-    /* 只能整对翻转，独立翻转任一轮都会令偏心向量同向。 */
+    /* 共舵向时只能整对翻转，独立翻转任一轮都会令偏心向量同向。 */
     bool reverse = fabsf(remainderf(offset - current, 8192.0f)) > 2048.0f;
     if (reverse) offset += 4096.0f;
     float peak = 0;
     for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
         if (!isfinite(result.drive_speed[i])) return ROBOT_STATUS_INVALID_ARGUMENT;
-        if (reverse) result.drive_speed[i] = -result.drive_speed[i];
-        result.steer_angle[i] = wrap(c->modules[i].steer_init_ticks + offset);
+        if (!turn) {
+            if (reverse) result.drive_speed[i] = -result.drive_speed[i];
+            result.steer_angle[i] = wrap(c->modules[i].steer_init_ticks + offset);
+        }
         peak = fmaxf(peak, fabsf(result.drive_speed[i]));
     }
     float limit = fminf(in->max_drive_speed, c->drive_max_rpm);

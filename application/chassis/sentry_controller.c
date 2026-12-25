@@ -40,6 +40,17 @@ static const MotorConfig_t *s_drive[SWERVE_MODULE_COUNT];
 static const MotorConfig_t *s_steer[SWERVE_MODULE_COUNT];
 static float s_max_rpm;
 static bool s_config_valid;
+/* 单个底盘控制任务持有。以 A 的电机坐标保存斜坡，B 按解算后的相对符号映射。 */
+typedef struct {
+    uint32_t tick_ms;
+    float rpm;
+    int8_t b_sign; /* 0 表示差速或尚未进入等幅控制。 */
+    bool reversing;
+} DrivePair;
+
+static DrivePair s_pair;
+static PID_Controller s_common_pid; /* 独立于差速转弯时的两套单轮速度环。 */
+static PID_Controller s_sync_pid;
 static bool s_braking;
 static bool s_brake_settled_seen;
 static uint32_t s_brake_start_ms;
@@ -69,6 +80,7 @@ void ChassisController_Init(ChassisController *c)
     if (!c) return;
     memset(c, 0, sizeof(*c));
     s_align = (SentrySteerAlign){0};
+    s_pair = (DrivePair){0};
     s_last_cmd = (ChassisCmd){0};
     s_braking = false;
     s_brake_settled_seen = false;
@@ -77,6 +89,14 @@ void ChassisController_Init(ChassisController *c)
     if (!s_swerve || robot->chassis_type != CHASSIS_TYPE_SWERVE ||
         robot->chassis_motor_count != 2U * SWERVE_MODULE_COUNT) return;
 
+    if (!init_pid(&s_common_pid, &s_swerve->drive_common_pid) ||
+        s_common_pid.Kp <= 0 || !isfinite(s_swerve->drive_current_slew_s) ||
+        s_swerve->drive_current_slew_s <= 0 ||
+        !isfinite(s_swerve->drive_accel_rpm_s) || s_swerve->drive_accel_rpm_s <= 0 ||
+        !isfinite(s_swerve->drive_decel_rpm_s) || s_swerve->drive_decel_rpm_s <= 0 ||
+        !isfinite(s_swerve->drive_sync_deadband_rpm) || s_swerve->drive_sync_deadband_rpm < 0 ||
+        !init_pid(&s_sync_pid, &s_swerve->drive_sync_pid) ||
+        s_sync_pid.Kp <= 0 || s_sync_pid.Ki < 0 || s_sync_pid.Kd < 0) return;
     s_max_rpm = s_swerve->drive_max_rpm;
     ChassisKinematicsInput input = {.swerve = s_swerve, .max_drive_speed = s_max_rpm};
     ChassisKinematicsOutput output;
@@ -143,6 +163,9 @@ void ChassisController_Stop(ChassisController *c)
     c->running = false;
     s_braking = false;
     s_brake_settled_seen = false;
+    s_pair = (DrivePair){0};
+    PID_Reset(&s_common_pid);
+    PID_Reset(&s_sync_pid);
     /* A feedback gap or CAN disarm invalidates alignment but cannot clear a
      * timeout latch while the command is still enabled. */
     bool fault = s_align.fault && s_last_cmd.enabled;
@@ -238,6 +261,179 @@ static float clamp(float value, float limit)
     return fmaxf(-limit, fminf(value, limit));
 }
 
+static bool pair_fresh(const ChassisController *c, uint32_t now)
+{
+    return now - c->motor_feedbacks[0].last_update_time <= 5U &&
+           now - c->motor_feedbacks[1].last_update_time <= 5U;
+}
+
+/* 差值采用完整的 A-B 转子 RPM。正修正从 A 扣除、加到 B。
+ * 松手时只用比例项，防止上一次牵引的积分改变制动力分配。 */
+static float sync_trim(const ChassisController *c, uint32_t now, float difference, bool braking)
+{
+    float excess = fabsf(difference) - s_swerve->drive_sync_deadband_rpm;
+    if (!pair_fresh(c, now) || excess <= 0) {
+        PID_Reset(&s_sync_pid);
+        return 0;
+    }
+    float error = copysignf(excess, difference);
+    if (braking) return clamp(s_sync_pid.Kp * error, s_sync_pid.output_max);
+    if (error * s_sync_pid.error[0] < 0) PID_Reset(&s_sync_pid);
+    return PID_Calculate(&s_sync_pid, 0, -error);
+}
+
+/* 调度停顿后最多推进 10 ms，避免速度和电流同时跳变。 */
+static float pair_elapsed(uint32_t now)
+{
+    float dt = fminf((float)(now - s_pair.tick_ms), 10.0f) * 0.001f;
+    s_pair.tick_ms = now;
+    return dt;
+}
+
+static float drive_current(ChassisController *c, unsigned i, float request)
+{
+    if (c->current_loop_enabled[i])
+        request = PID_Calculate(&c->current_pids[i], request, c->motor_feedbacks[i].current);
+    return clamp(request, MotorDriver_GetCommandLimit(s_drive[i]->motor_id));
+}
+
+/* request 为电机坐标下的有符号电流。撤力立即生效，切换极性时从零
+ * 重新限制电流增幅。可选的电流内环不能越过制动限幅或反转请求。 */
+static void set_pair_current(ChassisController *c, unsigned i, float request, float dt)
+{
+    float dir = copysignf(1, request);
+    float previous = fmaxf(0, dir * c->output_currents[i]);
+    float limit = fminf(c->speed_pids[i].output_max, MotorDriver_GetCommandLimit(s_drive[i]->motor_id));
+    if (request * c->motor_feedbacks[i].speed < 0)
+        limit = fminf(limit, CHASSIS_BRAKE_CURRENT_MAX);
+    limit = fminf(limit, previous + s_swerve->drive_current_slew_s * dt);
+    if (request == 0) {
+        PID_Reset(&c->current_pids[i]);
+        c->output_currents[i] = 0;
+        return;
+    }
+    float current = drive_current(c, i, clamp(request, limit));
+    c->output_currents[i] = (int16_t)(dir * fmaxf(0, fminf(limit, dir * current)));
+}
+
+/* 只允许实测超出本轮参考的轮子反向制动。平均速度低于目标时，
+ * 差速环即使饱和也不能继续驱动已明显超速的快轮。 */
+static float traction_request(float request, float target, float speed)
+{
+    float dir = copysignf(1, target);
+    float overspeed = dir * (speed - target);
+    /* 接近目标时按超速量收掉制动力，避免在参考值附近反复大电流切换。 */
+    float damping = s_common_pid.Kp * CHASSIS_BRAKE_KP_SCALE * fmaxf(0, overspeed);
+    float effort = fmaxf(-damping, dir * request);
+    if (overspeed > s_swerve->drive_sync_deadband_rpm) effort = fminf(0, effort);
+    return dir * effort;
+}
+
+/* 等幅运动共用一个速度积分器。b_sign 已包含安装方向和运动学差速符号，
+ * 平移时两电机原始转速异号，原地自转时同号。 */
+static void paired_drive(ChassisController *c, uint32_t now, const float errors[2])
+{
+    float a = c->target_speeds[0], b = c->target_speeds[1];
+    int8_t sign = (a < 0) == (b < 0) ? 1 : -1;
+    float va = c->motor_feedbacks[0].speed;
+    float vb = sign * c->motor_feedbacks[1].speed;
+    float mean = 0.5f * (va + vb);
+    if (s_pair.b_sign != sign || s_pair.rpm * a < 0) {
+        PID_Reset(&s_common_pid);
+        PID_Reset(&s_sync_pid);
+        for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
+            PID_Reset(&c->speed_pids[i]);
+            PID_Reset(&c->current_pids[i]);
+            c->output_currents[i] = 0;
+        }
+        s_pair.rpm = a * mean > 0 ? clamp(mean, fabsf(a)) : 0;
+        s_pair.b_sign = sign;
+    }
+    float dt = pair_elapsed(now);
+    float rate = fabsf(a) > fabsf(s_pair.rpm) ? s_swerve->drive_accel_rpm_s
+                                             : s_swerve->drive_decel_rpm_s;
+    s_pair.rpm += clamp(a - s_pair.rpm, rate * dt);
+    float projection = fmaxf(0, cosf(fmaxf(fabsf(errors[0]), fabsf(errors[1])) * RAD_PER_TICK));
+    float target = s_pair.rpm * projection;
+    if (fabsf(target) <= s_swerve->drive_output_deadband_rpm) {
+        PID_Reset(&s_common_pid);
+        PID_Reset(&s_sync_pid);
+        for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) reset_drive(c, i);
+        return;
+    }
+    /* 保留每路实际下发的转速参考供监控，单轮速度 PID 不参与等幅运算。 */
+    c->speed_pids[0].target = target;
+    c->speed_pids[1].target = sign * target;
+    float old_i = s_common_pid.iout;
+    float base = PID_Calculate(&s_common_pid, target, mean);
+    float trim = sync_trim(c, now, va - vb, false);
+    bool fresh = pair_fresh(c, now);
+    float ra = fresh ? traction_request(base - trim, target, va) : base;
+    float rb = fresh ? traction_request(base + trim, target, vb) : base;
+    set_pair_current(c, 0, ra, dt);
+    set_pair_current(c, 1, sign * rb, dt);
+
+    /* 电流斜坡或分配限幅生效时，禁止积分继续向饱和方向累积。 */
+    float applied = 0.5f * (c->output_currents[0] + sign * c->output_currents[1]);
+    float residual = s_common_pid.output - applied;
+    if (fabsf(residual) > 1 && residual * s_common_pid.error[0] > 0)
+        s_common_pid.iout = old_i;
+    float applied_trim = 0.5f * (sign * c->output_currents[1] - c->output_currents[0]);
+    if (fabsf(trim - applied_trim) > 1 && (trim - applied_trim) * s_sync_pid.error[0] > 0)
+        s_sync_pid.iout -= s_sync_pid.iterm;
+}
+
+static void compute_drive(ChassisController *c, uint32_t now, bool gated, const float errors[2])
+{
+    float a = c->target_speeds[0], b = c->target_speeds[1];
+    if (!gated && fabsf(a) > s_swerve->drive_output_deadband_rpm && fabsf(a) == fabsf(b)) {
+        paired_drive(c, now, errors);
+        return;
+    }
+    /* 横移叠加自转有意产生轮速差，切回单轮闭环时不继承共同环历史。 */
+    if (s_pair.b_sign) {
+        PID_Reset(&s_common_pid);
+        PID_Reset(&s_sync_pid);
+        for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
+            PID_Reset(&c->speed_pids[i]);
+            PID_Reset(&c->current_pids[i]);
+        }
+    }
+    s_pair = (DrivePair){.tick_ms = now};
+    for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
+        float target = gated ? 0 : c->target_speeds[i] * fmaxf(0, cosf(errors[i] * RAD_PER_TICK));
+        if (fabsf(target) <= s_swerve->drive_output_deadband_rpm) {
+            reset_drive(c, i);
+        } else {
+            float current = PID_Calculate(&c->speed_pids[i], target, c->motor_feedbacks[i].speed);
+            c->output_currents[i] = (int16_t)drive_current(c, i, current);
+        }
+    }
+}
+
+/* 松手后以平均速率建立只减不增的参考，禁止为追赶参考重新加速。
+ * 用无积分比例制动，转速反号时各自按实测速向制动。 */
+static void paired_brake(ChassisController *c, uint32_t now)
+{
+    float va = fabsf((float)c->motor_feedbacks[0].speed);
+    float vb = fabsf((float)c->motor_feedbacks[1].speed);
+    float mean = 0.5f * (va + vb);
+    float dt = pair_elapsed(now);
+    s_pair.rpm = fmaxf(0, fminf(mean, s_pair.rpm) - s_swerve->drive_decel_rpm_s * dt);
+    float base = fminf(CHASSIS_BRAKE_CURRENT_MAX, s_common_pid.Kp * (mean - s_pair.rpm));
+    /* 低速沿用原有比例阻尼上限，避免接近停稳时制动力骤增。 */
+    base = fminf(base, s_common_pid.Kp * CHASSIS_BRAKE_KP_SCALE * mean);
+    float trim = sync_trim(c, now, va - vb, true);
+    for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
+        float speed = c->motor_feedbacks[i].speed;
+        float effort = fmaxf(0, base + (i == 0 ? trim : -trim));
+        float damping = s_common_pid.Kp * CHASSIS_BRAKE_KP_SCALE * fabsf(speed);
+        float request = fabsf(speed) <= CHASSIS_BRAKE_STOP_RPM ? 0 :
+                        -copysignf(fminf(effort, damping), speed);
+        set_pair_current(c, i, request, dt);
+    }
+}
+
 /* 在线松手主动制动：锁住当前舵向，对驱动轮施加无积分纯比例反接制动，
  * 两轮停稳持续 CHASSIS_BRAKE_SETTLE_MS 或超时后返回 false，由调用方切零电流。 */
 static bool apply_active_brake(ChassisController *c, uint32_t now)
@@ -253,6 +449,10 @@ static bool apply_active_brake(ChassisController *c, uint32_t now)
         /* 按零速指令锁定共同舵向，避免把松手瞬间的两轮偏差固化到制动目标。 */
         ChassisKinematicsOutput hold;
         if (!compute_targets(c, &(ChassisCmd){0}, &hold)) return false;
+        PID_Reset(&s_common_pid);
+        PID_Reset(&s_sync_pid);
+        s_pair.rpm = 0.5f * (fabsf((float)c->motor_feedbacks[0].speed) +
+                             fabsf((float)c->motor_feedbacks[1].speed));
         s_braking = true;
         s_brake_start_ms = now;
         s_brake_settled_seen = false;
@@ -275,22 +475,17 @@ static bool apply_active_brake(ChassisController *c, uint32_t now)
         s_brake_settled_seen = false;
     }
 
+    if (s_pair.b_sign) paired_brake(c, now);
     float errors[SWERVE_MODULE_COUNT];
     for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
         uint8_t drive = s_drive[i]->motor_id, steer = s_steer[i]->motor_id;
-        Motor_Feedback *d = &c->motor_feedbacks[i], *s = &c->steer_feedbacks[i];
-        if (fabsf((float)d->speed) <= CHASSIS_BRAKE_STOP_RPM) {
-            reset_drive(c, i);
-        } else {
-            float brake_kp = c->speed_pids[i].Kp * CHASSIS_BRAKE_KP_SCALE;
-            float brake_limit = fminf(c->speed_pids[i].output_max, CHASSIS_BRAKE_CURRENT_MAX);
-            float current = clamp(-brake_kp * (float)d->speed, brake_limit);
-            if (c->current_loop_enabled[i]) {
-                current = PID_Calculate(&c->current_pids[i], current, d->current);
-            }
-            c->speed_pids[i].target = 0.0f;
-            c->target_speeds[i] = 0.0f;
-            c->output_currents[i] = (int16_t)clamp(current, MotorDriver_GetCommandLimit(drive));
+        Motor_Feedback *s = &c->steer_feedbacks[i];
+        if (!s_pair.b_sign) {
+            float speed = c->motor_feedbacks[i].speed;
+            float limit = fminf(c->speed_pids[i].output_max, CHASSIS_BRAKE_CURRENT_MAX);
+            float current = clamp(-c->speed_pids[i].Kp * CHASSIS_BRAKE_KP_SCALE * speed, limit);
+            if (fabsf(speed) <= CHASSIS_BRAKE_STOP_RPM) reset_drive(c, i);
+            else c->output_currents[i] = (int16_t)drive_current(c, i, current);
         }
 
         c->steer_target_angles[i] = s_brake_hold_steer[i];
@@ -315,6 +510,23 @@ static bool apply_active_brake(ChassisController *c, uint32_t now)
     return true;
 }
 
+/* 松手后很快按反向键时，参考值可能已归零，实车仍在滑行。
+ * 沿用原舵向和制动超时，直到两轮都进入停稳区才接受反向牵引。 */
+static bool needs_reversal_brake(const ChassisController *c, uint32_t now)
+{
+    float a = c->target_speeds[0], b = c->target_speeds[1];
+    if (!s_pair.b_sign || fabsf(a) <= s_swerve->drive_output_deadband_rpm ||
+        b != s_pair.b_sign * a) return false;
+    if (!s_pair.reversing && !s_braking && s_pair.rpm * a >= 0) return false;
+    if (!pair_fresh(c, now)) return true;
+    for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
+        float speed = c->motor_feedbacks[i].speed;
+        if (fabsf(speed) > CHASSIS_BRAKE_STOP_RPM &&
+            (s_pair.reversing || speed * c->target_speeds[i] < 0)) return true;
+    }
+    return false;
+}
+
 void ChassisController_ComputeCurrents(ChassisController *c, uint32_t now)
 {
     if (!c) return;
@@ -328,6 +540,19 @@ void ChassisController_ComputeCurrents(ChassisController *c, uint32_t now)
         if (s_last_cmd.active_brake && apply_active_brake(c, now)) return;
         ChassisController_Stop(c);
         return;
+    }
+    if (needs_reversal_brake(c, now)) {
+        s_pair.reversing = true;
+        if (!apply_active_brake(c, now)) ChassisController_Stop(c);
+        return;
+    }
+    if (s_braking) {
+        s_pair.reversing = false;
+        s_pair.b_sign = 0;
+        for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
+            PID_Reset(&c->current_pids[i]);
+            c->output_currents[i] = 0;
+        }
     }
     s_braking = false;
     s_brake_settled_seen = false;
@@ -348,20 +573,10 @@ void ChassisController_ComputeCurrents(ChassisController *c, uint32_t now)
     bool out_of_sync = fabsf(remainderf(errors[0] - errors[1], 8192.0f)) >
                        s_swerve->steer_alignment_threshold_ticks;
     if (out_of_sync) gated = true;
+    compute_drive(c, now, gated, errors);
     for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
         uint8_t drive = s_drive[i]->motor_id, steer = s_steer[i]->motor_id;
-        Motor_Feedback *d = &c->motor_feedbacks[i], *s = &c->steer_feedbacks[i];
-        /* 沿当前轮向投影，保留原始目标以免重复计算时累乘。 */
-        float target = gated ? 0.0f :
-            c->target_speeds[i] * fmaxf(0.0f, cosf(errors[i] * RAD_PER_TICK));
-        if (fabsf(target) <= s_swerve->drive_output_deadband_rpm) {
-            reset_drive(c, i);
-        } else {
-            float current = PID_Calculate(&c->speed_pids[i], target, d->speed);
-            if (c->current_loop_enabled[i])
-                current = PID_Calculate(&c->current_pids[i], current, d->current);
-            c->output_currents[i] = (int16_t)clamp(current, MotorDriver_GetCommandLimit(drive));
-        }
+        Motor_Feedback *s = &c->steer_feedbacks[i];
         float error = errors[i];
         /* 同向转舵时让领先轮以零速等候；相向收敛时两轮都继续纠偏。 */
         if (out_of_sync && errors[0] * errors[1] > 0 && fabsf(error) < fabsf(errors[1U - i]))

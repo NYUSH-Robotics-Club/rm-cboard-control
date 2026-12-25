@@ -837,6 +837,13 @@ def port_priority(port) -> int:
         if value
     )
 
+    vid = getattr(port, "vid", None)
+    pid = getattr(port, "pid", None)
+    # A probe's virtual COM port can remain present after the MCU USB disconnects.
+    if (vid, pid) == (0x0483, 0x374B) or any(
+        name in text for name in ("st-link", "stlink", "j-link", "jlink")
+    ):
+        return -100
     if device.startswith("/dev/ttys"):
         return -100
 
@@ -846,15 +853,11 @@ def port_priority(port) -> int:
     elif device.startswith("/dev/ttyusb") or device.startswith("/dev/cu.usbserial"):
         score += 10
 
-    vid = getattr(port, "vid", None)
-    pid = getattr(port, "pid", None)
     if (vid, pid) in AUTO_PORT_VID_PIDS:
         score += 100
 
     if "vision comm" in text:
         score += 80
-    if "st-link" in text or "j-link" in text:
-        score -= 40
 
     return score
 
@@ -901,9 +904,9 @@ def resolve_serial_port(port_arg: str | None) -> tuple[str, bool]:
 
     usb_like = [
         port
-        for port in ports
-        if getattr(port, "vid", None) is not None
-        or (getattr(port, "device", "") or "").startswith(("/dev/ttyACM", "/dev/ttyUSB"))
+        for score, device, port in scored_ports
+        if score >= 0 and (getattr(port, "vid", None) is not None
+                           or device.startswith(("/dev/ttyACM", "/dev/ttyUSB")))
     ]
     if len(usb_like) == 1:
         return usb_like[0].device, True

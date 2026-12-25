@@ -13,7 +13,7 @@
 #define SENTRY_LOADER_ID 3U
 
 #define SENTRY_STEER_A_ZERO 5143.0f  /* 正后舵轮 (-R,0) 零点：平行度微调值 1047 + 半圈 4096 ticks。 */
-#define SENTRY_STEER_B_ZERO 2404.0f  /* A=5143、B=6500 时偏心同向，B 减半圈使轴到轮的向量反向。 */
+#define SENTRY_STEER_B_ZERO 6500.0f  /* 正前舵轮偏心反向基准，保持轮面平行度微调值。 */
 #define SENTRY_YAW_FORWARD 6647U     /* 2026-12-23 5 朝向 IMU 速度积分闭环标定（由 6715 微调 -68 ticks / -3.0°） */
 #define SENTRY_SMALL_YAW_CENTER 4114U /* 实测硬限位 3802(右)..4426(左)，受机构遮挡总行程 27.4° (±13.7°) */
 #define SENTRY_PITCH_ZERO 5549.0f     /* 实测 IMU pitch=0.0° 水平编码 */
@@ -115,6 +115,12 @@ static const SwerveChassisConfig g_swerve_sentry = {
     .vel_deadband = 0.08f,
     .spin_to_translate_deadband = 0.15f,
     .drive_output_deadband_rpm = 3.5f,
+    .drive_common_pid = {12.0f, 35.0f, 0.0f, 12000.0f, 4000.0f},
+    .drive_current_slew_s = 240000.0f, /* 2 ms 最多增加 480 电流刻度。 */
+    .drive_accel_rpm_s = 10000.0f,  /* 从静止到 2700 RPM 的目标斜坡为 270 ms。 */
+    .drive_decel_rpm_s = 24000.0f,
+    .drive_sync_deadband_rpm = 80.0f,
+    .drive_sync_pid = {7.0f, 3.0f, 0.0f, 4800.0f, 400.0f},
     .steer_max_delta_deg = 38.0f,
     .steer_deadband_deg = 0.35f,
     .steer_drive_gate_deg = 45.0f,
@@ -200,7 +206,7 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
     },
     {
         DJI_M(CAN_CHANNEL_1, SENTRY_DRIVE_B_ID),
-        .motor_id = 2, .direction = -1, /* 与 B 轮舵向零点的半圈偏移配对。 */
+        .motor_id = 2, .direction = 1, /* B 轮零点为 6500 时的滚动正向。 */
         .type = MOTOR_TYPE_M3508, .role = MOTOR_ROLE_CHASSIS_DRIVE,
         .limits.m3508.speed_limit = 6000.0f,
         .pid_outer = {12.0f, 35.0f, 0.0f, 12000.0f, 4000.0f},
@@ -229,8 +235,9 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
         .limits.gm6020 = {.angle_max = 8191.0f, .initial_angle = -1.0f},
         .feedforward = {.velocity_gain = 100.0f, .bias = 0.0f, .output_max = 6000.0f},
         .yaw_control = &s_yaw_control,
-        .pid_outer = {0.30f, 0.0f, 0.0f, 80.0f, 0.0f},
-        .pid_inner = {260.0f, 900.0f, 0.0f, 18000.0f, 4500.0f}
+        /* 锁角外环按 RPM/tick 回正；速度环按电压原始刻度/RPM 比例反馈，积分时间单位为秒。 */
+        .pid_outer = {0.60f, 0.01f, 0.0f, 80.0f, 0.0f},
+        .pid_inner = {160.0f, 850.0f, 0.0f, 18000.0f, 4500.0f}
     },
     {
         DJI_GM(CAN_CHANNEL_2, SENTRY_SMALL_YAW_ID, GM6020_COMMAND_VOLTAGE),

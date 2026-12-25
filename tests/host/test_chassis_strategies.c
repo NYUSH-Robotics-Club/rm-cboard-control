@@ -30,24 +30,25 @@ static void test_paired_steering(void)
     const SwerveChassisConfig *cfg = g_robot_config_sentry_swerve.swerve;
     const ChassisStrategy *strategy = SwerveChassisStrategy_Get();
     const float a = cfg->modules[0].steer_init_ticks, b = cfg->modules[1].steer_init_ticks;
-    assert(a == 5143 && b == 2404);
+    assert(a == 5143 && b == 6500);
     ChassisKinematicsInput in = {.swerve = cfg, .max_drive_speed = cfg->drive_max_rpm,
-        .steer_feedback_valid = {true, true}, .steer_current_ticks = {5143, 6500}};
+        .steer_feedback_valid = {true, true}, .steer_current_ticks = {5143, 2404}};
     ChassisKinematicsOutput out;
     /* Start with co-directed eccentricities, sweep both encoder wraps, then
      * alternate spin and translation across the independent flip boundary. */
-    for (int i = 0; i < 720; ++i) {
+    for (int i = 0; i < 1080; ++i) {
         float angle = (float)i * 0.01745329252f;
         in.vx = .5f * cosf(angle);
         in.vy = .5f * sinf(angle);
-        in.spin_mode = i >= 360;
-        in.wz = i % 2 ? .6f : -.6f;
+        in.spin_mode = i >= 720;
+        in.wz = i < 360 ? 0 : (i % 2 ? .6f : -.6f);
         assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
-        near(remainderf((out.steer_angle[0] - a) - (out.steer_angle[1] - b), 8192), 0);
+        bool paired = !in.wz || in.spin_mode || fabsf(in.vx) <= 1e-6f;
+        if (paired) near(remainderf(out.steer_angle[1] - out.steer_angle[0] - 1357, 8192), 0);
         float x, y, z;
         assert(SwerveChassis_EstimateBodyVelocity(cfg, out.drive_speed, out.steer_angle, &x, &y, &z));
         near(x, in.vx); near(y, in.vy);
-        near(z, fabsf(in.vx) > 1e-6f ? 0 : in.wz);
+        near(z, in.spin_mode && fabsf(in.vx) > 1e-6f ? 0 : in.wz);
         for (unsigned j = 0; j < 2; ++j)
             in.steer_current_ticks[j] = fmodf(out.steer_angle[j] + (j ? 8191 : 1), 8192);
     }
@@ -139,12 +140,18 @@ static void test_swerve(void)
     assert(SwerveChassis_EstimateBodyVelocity(&cfg, out.drive_speed, out.steer_angle, &x, &y, &z));
     near(x, 0); near(y, .55f * 1000 / 4150); near(z, 1000.0f / 4150);
 
-    /* Longitudinal translation cancels spin, without scaling down translation. */
+    /* SPIN retains translation priority. Manual steering preserves the twist
+     * ratio when both wheels need to be scaled down to the RPM ceiling. */
     cfg.spin_translate_scale = 1.0f;
     in.spin_mode = true; in.vx = 0.6f; in.vy = 0; in.wz = 1.0f; in.max_drive_speed = 3000;
     assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
     assert(SwerveChassis_EstimateBodyVelocity(&cfg, out.drive_speed, out.steer_angle, &x, &y, &z));
     near(x, 0.6f); near(y, 0.0f); near(z, 0);
+    in.spin_mode = false;
+    assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
+    assert(SwerveChassis_EstimateBodyVelocity(&cfg, out.drive_speed, out.steer_angle, &x, &y, &z));
+    float scale = 3000 / hypotf(1800, 2500);
+    near(x, .6f * scale); near(y, 0); near(z, scale);
     cfg.spin_translate_scale = 0.55f;
 
     /* A reversed target adds a full turn and can round up to 16384. */

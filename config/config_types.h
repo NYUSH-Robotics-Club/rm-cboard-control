@@ -281,6 +281,12 @@ typedef struct {
     float vel_deadband;
     float spin_to_translate_deadband;
     float drive_output_deadband_rpm;
+    PIDParams_t drive_common_pid; /* 等幅运动的平均转速环，输出为每轮电流原始刻度。 */
+    float drive_current_slew_s;   /* 每秒允许增加的电流指令幅值，原始刻度/s。 */
+    float drive_accel_rpm_s;     /* M3508 转子目标变化率，RPM/s。 */
+    float drive_decel_rpm_s;
+    float drive_sync_deadband_rpm;
+    PIDParams_t drive_sync_pid;  /* 同向化后的完整转速差 RPM -> 每轮反向叠加的电流刻度。 */
     float steer_max_delta_deg;
     float steer_deadband_deg;
     float steer_drive_gate_deg;
