@@ -195,7 +195,7 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
         .motor_id = 1, .direction = -1, /* 与 A 轮舵向零点的半圈偏移配对。 */
         .type = MOTOR_TYPE_M3508, .role = MOTOR_ROLE_CHASSIS_DRIVE,
         .limits.m3508.speed_limit = 6000.0f,
-        .pid_outer = {12.0f, 35.0f, 0.0f, 12000.0f, 4000.0f},
+        .pid_outer = {4.15f, 20.0f, 0.0f, 12000.0f, 4000.0f},
         .pid_inner = {0}
     },
     {
@@ -203,7 +203,7 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
         .motor_id = 2, .direction = 1, /* B 轮零点为 6500 时的滚动正向。 */
         .type = MOTOR_TYPE_M3508, .role = MOTOR_ROLE_CHASSIS_DRIVE,
         .limits.m3508.speed_limit = 6000.0f,
-        .pid_outer = {12.0f, 35.0f, 0.0f, 12000.0f, 4000.0f},
+        .pid_outer = {4.05f, 10.0f, 0.0f, 12000.0f, 4000.0f},
         .pid_inner = {0}
     },
     {

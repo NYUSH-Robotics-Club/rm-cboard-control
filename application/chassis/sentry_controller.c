@@ -20,7 +20,7 @@
 #define CHASSIS_BRAKE_STOP_RPM 80.0f    /* M3508 转子 80 RPM (~2 cm/s) 视为停稳，避免齿轮间隙低速抽搐 */
 #define CHASSIS_BRAKE_SETTLE_MS 40U     /* 两轮停稳持续 40 ms 后撤力，避免静止憋压发热 */
 #define CHASSIS_BRAKE_MAX_MS 1500U      /* 主动制动超时兜底，防异常打滑长时间大电流 */
-#define CHASSIS_BRAKE_KP_SCALE 0.50f    /* 柔和纯比例阻尼制动（6 counts/RPM），防急刹抱死与回弹 */
+#define CHASSIS_BRAKE_KP 6.0f          /* 电流指令刻度/RPM，松手制动强度独立于牵引速度环调参。 */
 #define CHASSIS_BRAKE_CURRENT_MAX 6000.0f /* 限制最大制动力矩，避免轮胎打滑或车体点头回弹 */
 
 typedef struct {
@@ -282,9 +282,8 @@ static bool apply_active_brake(ChassisController *c, uint32_t now)
         if (fabsf((float)d->speed) <= CHASSIS_BRAKE_STOP_RPM) {
             reset_drive(c, i);
         } else {
-            float brake_kp = c->speed_pids[i].Kp * CHASSIS_BRAKE_KP_SCALE;
             float brake_limit = fminf(c->speed_pids[i].output_max, CHASSIS_BRAKE_CURRENT_MAX);
-            float current = clamp(-brake_kp * (float)d->speed, brake_limit);
+            float current = clamp(-CHASSIS_BRAKE_KP * (float)d->speed, brake_limit);
             if (c->current_loop_enabled[i]) {
                 current = PID_Calculate(&c->current_pids[i], current, d->current);
             }
