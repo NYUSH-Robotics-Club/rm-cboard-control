@@ -15,6 +15,15 @@
 #include <string.h>
 
 static CommandRouterInput s_input;
+typedef struct {
+    bool heading_valid;
+    float relative_deg;
+    uint32_t feedback_ms;
+    bool speed_valid;
+    float speed_rpm;
+    int8_t speed_ccw_sign;
+} YawHeadingSnapshot;
+static YawHeadingSnapshot s_big_yaw_heading;
 static CommandRouterOutput s_output;
 static CommandRouter s_router;
 static bool s_initialized = false;
@@ -25,6 +34,8 @@ static bool s_neutral_seen;
 static bool s_neutral_from_rc;
 static uint32_t s_neutral_since_ms;
 static bool s_autonomous_route_active;
+static bool s_chassis_hold_valid;
+static float s_chassis_hold_yaw_deg;
 /* 派发上下文独占；计数是已交付消息，不是UART接收帧数。 */
 static uint32_t s_rc_sequence, s_rc_dispatch_ms, s_route_sequence;
 
@@ -55,6 +66,7 @@ static void update_yaw_heading(void) {
     s_input.encoder_follow = follow != NULL;
     s_input.yaw_heading_valid = false;
     s_input.yaw_speed_valid = false;
+    memset(&s_big_yaw_heading, 0, sizeof(s_big_yaw_heading));
     if (!follow || follow->yaw_forward_ticks >= 8192U ||
         (follow->yaw_ccw_sign != 1 && follow->yaw_ccw_sign != -1)) return;
 
@@ -63,7 +75,16 @@ static void update_yaw_heading(void) {
     float ticks = snapshot.position - (float)follow->yaw_forward_ticks;
     if (ticks > 4096.0f) ticks -= 8192.0f;
     if (ticks < -4096.0f) ticks += 8192.0f;
-    s_input.yaw_relative_deg = ticks * (360.0f / 8192.0f) * follow->yaw_ccw_sign;
+    float big_relative_deg = ticks * (360.0f / 8192.0f) * follow->yaw_ccw_sign;
+    /* 保留纯大 Yaw 航向供 Nav2/SX 使用（Odin1 固连于大 Yaw，不受小 Yaw 偏转影响）。 */
+    s_big_yaw_heading.heading_valid = true;
+    s_big_yaw_heading.relative_deg = big_relative_deg;
+    s_big_yaw_heading.feedback_ms = snapshot.feedback_timestamp_ms;
+    s_big_yaw_heading.speed_valid = isfinite(snapshot.speed);
+    s_big_yaw_heading.speed_rpm = snapshot.speed;
+    s_big_yaw_heading.speed_ccw_sign = follow->yaw_ccw_sign;
+
+    s_input.yaw_relative_deg = big_relative_deg;
     s_input.yaw_feedback_ms = snapshot.feedback_timestamp_ms;
     s_input.yaw_speed_rpm = snapshot.speed;
     s_input.yaw_speed_ccw_sign = follow->yaw_ccw_sign;
@@ -75,7 +96,7 @@ static void update_yaw_heading(void) {
             !isfinite(snapshot.speed) || !yaw_snapshot(MOTOR_ROLE_GIMBAL_YAW_MINOR, &minor) ||
             !isfinite(minor.speed)) return;
         float offset = remainderf(minor.position - dy->minor_center_ticks, 8192.0f);
-        /* yaw_relative_deg 为底盘相对云台的逆时针角；小 yaw 逆时针转时底盘相对角减小。 */
+        /* yaw_relative_deg 为底盘相对小 Yaw（枪口）的逆时针角；小 yaw 逆时针转时底盘相对角减小。 */
         s_input.yaw_relative_deg = normalize_angle_180(s_input.yaw_relative_deg -
             offset * (360.0f / 8192.0f) * dy->minor_ccw_sign);
         /* 合成航向的有效期取决于较旧的反馈，毫秒计数可回绕。 */
@@ -86,6 +107,16 @@ static void update_yaw_heading(void) {
     }
     s_input.yaw_heading_valid = true;
     s_input.yaw_speed_valid = true;
+}
+
+/* 将路由输入切换为纯大 Yaw 参考系（供 SX/Nav2 云台系平移与小陀螺平移使用）。 */
+static void apply_big_yaw_heading(CommandRouterInput *dst) {
+    dst->yaw_heading_valid = s_big_yaw_heading.heading_valid;
+    dst->yaw_relative_deg = s_big_yaw_heading.relative_deg;
+    dst->yaw_feedback_ms = s_big_yaw_heading.feedback_ms;
+    dst->yaw_speed_valid = s_big_yaw_heading.speed_valid;
+    dst->yaw_speed_rpm = s_big_yaw_heading.speed_rpm;
+    dst->yaw_speed_ccw_sign = s_big_yaw_heading.speed_ccw_sign;
 }
 
 static void on_rc_update(const MsgEvent *event, void *user_data) {
@@ -129,11 +160,14 @@ void CmdController_Init(void) {
     }
 
     memset(&s_input, 0, sizeof(s_input));
+    memset(&s_big_yaw_heading, 0, sizeof(s_big_yaw_heading));
     memset(&s_output, 0, sizeof(s_output));
     s_remote_updated = false;
     s_remote_seen = false;
     s_last_remote_ms = 0U;
     s_autonomous_route_active = false;
+    s_chassis_hold_valid = false;
+    s_chassis_hold_yaw_deg = 0.0f;
     s_rc_sequence = s_rc_dispatch_ms = s_route_sequence = 0U;
     CommandRouter_Init(&s_router);
 
@@ -246,6 +280,50 @@ static void apply_navigation(const RobotConfig_t *robot, const SentryBridgeComma
     s_output.gimbal.yaw_speed_cap_rpm = fabsf(rate) / 6.0f;
 }
 
+/* 双舵轮平移防甩尾闭环：用顶部 IMU 减去双 Yaw 关节角/转速得到底盘真实世界航向与角速度，
+ * 在无手动旋转请求且非小陀螺平移时输出小幅反向 wz 抵抗换向冲击、打滑与两轮阻力不均。
+ * 舵轮转向+车体响应约有 60ms 相位滞后，kd 过大会在 ~4Hz 激发自激振荡，故保持低阻尼与温和限幅。 */
+static void apply_chassis_heading_hold(const RobotConfig_t *robot, uint32_t now_ms) {
+    const float rad_to_deg = 57.2957795f;
+    const float kp_wz_per_deg = 0.012f;
+    const float kd_wz_per_deg_s = 0.0010f;
+    const float max_corr_wz = 0.22f;
+
+    if (!robot || robot->chassis_type != CHASSIS_TYPE_SWERVE ||
+        !s_output.chassis.enabled || s_output.chassis.spin_mode ||
+        fabsf(s_output.chassis.wz) >= 1e-3f ||
+        hypotf(s_output.chassis.vx, s_output.chassis.vy) < 0.08f) {
+        s_chassis_hold_valid = false;
+        return;
+    }
+    bool imu_fresh = s_input.sensor.imu_valid &&
+        isfinite(s_input.sensor.yaw_total_angle) &&
+        isfinite(s_input.sensor.g_gz_cal) &&
+        (uint32_t)(now_ms - s_input.sensor.imu_timestamp_ms) <= 50U;
+    bool yaw_fresh = s_input.yaw_heading_valid && s_input.yaw_speed_valid &&
+        isfinite(s_input.yaw_relative_deg) && isfinite(s_input.yaw_speed_rpm) &&
+        (uint32_t)(now_ms - s_input.yaw_feedback_ms) <= 50U;
+    if (!imu_fresh || !yaw_fresh) {
+        s_chassis_hold_valid = false;
+        return;
+    }
+    /* yaw_relative_deg = 底盘相对云台逆时针角，故 底盘世界角 = 云台IMU角 + yaw_relative_deg。 */
+    float chassis_yaw_deg = normalize_angle_180(
+        s_input.sensor.yaw_total_angle + s_input.yaw_relative_deg);
+    float chassis_wz_deg_s = s_input.sensor.g_gz_cal * rad_to_deg +
+        s_input.yaw_speed_rpm * (float)s_input.yaw_speed_ccw_sign * 6.0f;
+    if (!s_chassis_hold_valid) {
+        s_chassis_hold_yaw_deg = chassis_yaw_deg;
+        s_chassis_hold_valid = true;
+        return;
+    }
+    float err_deg = normalize_angle_180(s_chassis_hold_yaw_deg - chassis_yaw_deg);
+    if (fabsf(err_deg) < 1.0f && fabsf(chassis_wz_deg_s) < 5.0f) return;
+    float wz_corr = kp_wz_per_deg * err_deg - kd_wz_per_deg_s * chassis_wz_deg_s;
+    if (!isfinite(wz_corr)) return;
+    s_output.chassis.wz = fmaxf(-max_corr_wz, fminf(wz_corr, max_corr_wz));
+}
+
 void CmdController_Task(uint32_t current_tick) {
     if (!s_initialized) {
         return;
@@ -323,7 +401,9 @@ void CmdController_Task(uint32_t current_tick) {
             isfinite(sentry_command.vx) && isfinite(sentry_command.vy) &&
             fabsf(sentry_command.vx) <= 1.0f && fabsf(sentry_command.vy) <= 1.0f &&
             sentry_command.vx * sentry_command.vx + sentry_command.vy * sentry_command.vy <= 1.0001f) {
-            /* 小陀螺下将云台系平移直接送入 CommandRouter，自动复用 20ms 转速超前预测。 */
+            /* 小陀螺下将云台系平移送入 CommandRouter，自动复用 20ms 转速超前预测，
+             * 且使用纯大 Yaw 参考系以对齐大 Yaw 上的 Odin1。 */
+            apply_big_yaw_heading(&route_input);
             route_input.remote.rc.ch[3] = (int16_t)lroundf(sentry_command.vx * 660.0f);
             route_input.remote.rc.ch[2] = (int16_t)lroundf(-sentry_command.vy * 660.0f);
         }
@@ -354,8 +434,12 @@ void CmdController_Task(uint32_t current_tick) {
     }
 
     if (sentry_online && route_input.remote_online) {
-        apply_navigation(robot, &sentry_command, &route_input, current_tick);
+        CommandRouterInput nav_input = route_input;
+        apply_big_yaw_heading(&nav_input);
+        apply_navigation(robot, &sentry_command, &nav_input, current_tick);
     }
+
+    apply_chassis_heading_hold(robot, current_tick);
 
     if (nav && nav->enabled) {
         VisionComm_SetSentryCommandTelemetry(s_output.chassis.vx, s_output.chassis.vy,

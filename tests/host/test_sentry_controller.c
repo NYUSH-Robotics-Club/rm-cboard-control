@@ -193,24 +193,31 @@ int main(void)
         assert(g_sentry_monitor.magic == 0x53454E4DU && !(g_sentry_monitor.seq & 1U));
         assert(g_sentry_monitor.align_state == 2 && !g_sentry_monitor.drive_gated);
         assert(c->speed_pids[0].target == -6000.0f && c->speed_pids[1].target == 6000.0f);
-        /* A is 683 ticks (~30 degrees) off target. B remains aligned. */
-        feedback(0, (uint16_t)((a0 + 8192U - 683U) % 8192U));
+        /* A is 341 ticks (~15 degrees, within 18 deg gate) off target. B remains aligned. */
+        feedback(0, (uint16_t)((a0 + 8192U - 341U) % 8192U));
         command(true, 1);
         assert(g_sentry_monitor.drive_gated && !output[1] && !output[2]);
-        GM6020FeedbackEvent b = {.id = 4, .angle = b0 - 300U, .tick_ms = now};
+        GM6020FeedbackEvent b = {.id = 4, .angle = b0 - 150U, .tick_ms = now};
         MsgCenter_Publish(TOPIC_GM6020_FEEDBACK, &b, sizeof(b));
         MsgCenter_Dispatch();
         command(true, 1);
         assert(g_sentry_monitor.drive_gated && !output[1] && !output[2]);
         assert(c->steer_speed_pids[0].target > 0 && c->steer_speed_pids[1].target == 0);
-        /* Equal errors retain the common heading, so cosine scaling can resume. */
+        /* Equal errors within 18 deg retain the common heading, so cosine scaling can resume. */
+        b.angle = b0 - 341U;
+        MsgCenter_Publish(TOPIC_GM6020_FEEDBACK, &b, sizeof(b));
+        MsgCenter_Dispatch();
+        command(true, 1);
+        assert(fabsf(c->speed_pids[0].target / -6000.0f - cosf(341.0f * 6.28318530718f / 8192.0f)) < .0002f);
+        assert(c->speed_pids[1].target == -c->speed_pids[0].target && !g_sentry_monitor.drive_gated);
+        assert(g_sentry_monitor.drive_target_rpm[0] == (int16_t)c->speed_pids[0].target);
+        /* Beyond 18 deg gate (e.g. 30 deg = 683 ticks) both drives must pause even if equal. */
+        feedback(0, (uint16_t)((a0 + 8192U - 683U) % 8192U));
         b.angle = b0 - 683U;
         MsgCenter_Publish(TOPIC_GM6020_FEEDBACK, &b, sizeof(b));
         MsgCenter_Dispatch();
         command(true, 1);
-        assert(fabsf(c->speed_pids[0].target / -6000.0f - .8660254f) < .0002f);
-        assert(c->speed_pids[1].target == -c->speed_pids[0].target && !g_sentry_monitor.drive_gated);
-        assert(g_sentry_monitor.drive_target_rpm[0] == (int16_t)c->speed_pids[0].target);
+        assert(g_sentry_monitor.drive_gated && !output[1] && !output[2]);
         feedback(0, a0);
         /* Only module B is off target. Both drives stop before the steering slew clamp. */
         b.angle = (uint16_t)((b0 + 8192U - 1430U) % 8192U);

@@ -32,5 +32,11 @@ logger *args:
 logger-cli *args:
     logger-cli {{args}}
 
+# Start the USB CDC vision + radar bridge (auto-detects port, or pass --port /dev/ttyACM0).
+sentry-bridge *args:
+    #!/usr/bin/env bash
+    exec python3 scripts/sentry_bridge.py {{args}}
+
 alias lg := logger
 alias lc := logger-cli
+alias bridge := sentry-bridge

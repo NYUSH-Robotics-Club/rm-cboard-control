@@ -86,7 +86,8 @@ static RobotStatus compute(const ChassisKinematicsInput *in, ChassisKinematicsOu
     float offset = current;
     bool translate = mag >= c->vel_deadband && mag > 0;
     bool mix = c->enable_spin_translate_mix;
-    bool rotate = mix ? (in->spin_mode || fabsf(in->wz) > 0.05f)
+    /* 平移叠加旋转时放开小幅 wz（供底盘航向防甩尾闭环平滑纠偏），静止仍保留 0.05 死区。 */
+    bool rotate = mix ? (in->spin_mode || fabsf(in->wz) > (translate ? 1e-4f : 0.05f))
                       : (in->spin_mode ? mag <= c->spin_to_translate_deadband : fabsf(in->wz) > 0.1f);
     bool longitudinal = translate && fabsf(in->vx) > 1e-6f;
     /* 启用混合时，普通组合转弯与小陀螺边转边走都叠加各自切向速度；禁用混合仍按平移优先。 */

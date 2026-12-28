@@ -91,7 +91,7 @@ int main(void)
     assert(robot->nav_bridge->enable_sp_vision && robot->nav_bridge->sp_yaw_sign == -1 &&
            robot->nav_bridge->sp_pitch_sign == 1 && robot->nav_bridge->sp_roll_sign == 1 &&
            robot->nav_bridge->sp_bullet_speed_mps > 0.0f);
-    assert(robot->swerve->steer_drive_gate_deg == 45.0f);
+    assert(robot->swerve->steer_drive_gate_deg == 18.0f);
     assert(robot->nav_bridge->allow_bt_scan && robot->chassis_follow->yaw_forward_ticks < 8192U);
     assert(robot->chassis_follow->yaw_ccw_sign == -1);
     assert(robot->total_motor_count == 10 && robot->gimbal_motor_count == 3);

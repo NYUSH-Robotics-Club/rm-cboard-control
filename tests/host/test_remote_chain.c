@@ -495,7 +495,10 @@ int main(void)
     assert(chassis.enabled && !chassis.spin_mode && fabsf(chassis.vy - .5f) < 1e-5f);
     assert(gimbal.yaw_speed_cap_rpm == 10 && fabsf(gimbal.pitch_rate + 0.25f) < 1e-5f &&
            !shooter.friction_enabled && !shooter.feed_enabled);
-    /* Big yaw +90° CCW, minor yaw -45° CW across zero => total +45° CCW (+X,+Y). */
+    /* Big yaw +90° CCW, minor yaw -45° CW across zero:
+     * - SX/Nav2 follows pure big yaw (+90° -> +Y) so Odin1 on big yaw stays aligned
+     *   even when minor yaw deflects or loses feedback.
+     * - RC manual follow combines big + minor yaw (+45° -> +X,+Y) for gun-forward driving. */
     dy.minor_center_ticks = 64;
     minor_snapshot = yaw_snapshot;
     minor_snapshot.position = 8192 + 64 - 1024;
@@ -503,11 +506,15 @@ int main(void)
     assert(chassis.enabled && fabsf(chassis.vy - .5f) < 1e-5f);
     dy.enabled = true;
     CmdController_Task(now_ms); MsgCenter_Dispatch();
-    assert(chassis.enabled && fabsf(chassis.vx - .353553f) < 1e-5f &&
-           fabsf(chassis.vy - .353553f) < 1e-5f);
+    assert(chassis.enabled && fabsf(chassis.vx) < 1e-5f && fabsf(chassis.vy - .5f) < 1e-5f);
+    /* Minor yaw staleness does not break SX big-yaw navigation; stale big yaw does. */
     minor_snapshot.feedback_timestamp_ms = now_ms - 21U;
     CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(chassis.enabled && fabsf(chassis.vy - .5f) < 1e-5f);
+    yaw_snapshot.feedback_timestamp_ms = now_ms - 21U;
+    CmdController_Task(now_ms); MsgCenter_Dispatch();
     assert(!chassis.enabled);
+    yaw_snapshot.feedback_timestamp_ms = now_ms;
     /* SX_CHASSIS_FRAME (0x08) drives directly in chassis FLU frame without rotating by yaw. */
     bridge_command.control_flags = 0x40U | 0x08U;
     bridge_command.vx = 0.5f;
@@ -515,7 +522,7 @@ int main(void)
     CmdController_Task(now_ms); MsgCenter_Dispatch();
     assert(chassis.enabled && fabsf(chassis.vx - 0.5f) < 1e-5f &&
            fabsf(chassis.vy + 0.25f) < 1e-5f);
-    /* SX_SPIN_MODE (0x10) enables chassis spin + gimbal world heading lock + gimbal-frame translation. */
+    /* SX_SPIN_MODE (0x10) enables chassis spin + gimbal world heading lock + big-yaw translation. */
     yaw_snapshot.feedback_timestamp_ms = now_ms + 4;
     minor_snapshot.feedback_timestamp_ms = now_ms + 4;
     yaw_snapshot.speed = 0.0f;
@@ -525,22 +532,45 @@ int main(void)
     now_ms += 4;
     CmdController_Task(now_ms); MsgCenter_Dispatch();
     assert(chassis.enabled && chassis.spin_mode && fabsf(chassis.wz - 0.55f) < 1e-5f);
-    assert(fabsf(chassis.vx - 0.353553f) < 0.003f && fabsf(chassis.vy - 0.353553f) < 0.003f);
+    assert(fabsf(chassis.vx) < 0.003f && fabsf(chassis.vy - 0.5f) < 0.003f);
     assert(gimbal.enabled && gimbal.yaw_rate_memo > 0.5f && fabsf(gimbal.pitch_rate - 0.2f) < 1e-5f);
     /* Clearing SX_SPIN_MODE stops chassis spin while CommandRouter holds gimbal brake window. */
     bridge_command = (SentryBridgeCommand){.control_flags = 0x40U};
     now_ms += 4;
     CmdController_Task(now_ms); MsgCenter_Dispatch();
     assert(!chassis.enabled && !chassis.spin_mode && chassis.active_brake && gimbal.yaw_rate_memo > 0.5f);
+    /* Invalid big yaw feedback disables SX chassis output. */
     bridge_command.control_flags = 0x45U;
     bridge_command.vx = 0.5f;
     bridge_command.vy = 0.0f;
-    minor_snapshot.feedback_timestamp_ms = now_ms;
-    minor_snapshot.feedback_valid = false;
+    yaw_snapshot.feedback_timestamp_ms = now_ms;
+    yaw_snapshot.feedback_valid = false;
     CmdController_Task(now_ms); MsgCenter_Dispatch();
     assert(!chassis.enabled && !chassis.active_brake);
+    yaw_snapshot.feedback_valid = true;
+    /* RC manual gimbal-follow still combines big (+90°) + minor (-45°) => +45° (+X,+Y). */
+    bridge_valid = false;
+    now_ms += 4;
+    yaw_snapshot.feedback_timestamp_ms = now_ms;
+    minor_snapshot.feedback_timestamp_ms = now_ms;
+    minor_snapshot.feedback_valid = true;
+    RemoteControlMessage rc_follow = {0};
+    rc_follow.rc.s[0] = RC_SW_DOWN;
+    rc_follow.rc.s[1] = RC_SW_MID;
+    rc_follow.rc.ch[3] = 330;
+    MsgCenter_Publish(TOPIC_RC_UPDATE, &rc_follow, sizeof(rc_follow));
+    MsgCenter_Dispatch();
+    CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(chassis.enabled && fabsf(chassis.vx - .353553f) < 1e-4f &&
+           fabsf(chassis.vy - .353553f) < 1e-4f);
+    minor_snapshot.feedback_timestamp_ms = now_ms - 21U;
+    CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(!chassis.enabled);
+    /* Wait for RC timeout before asserting nav_bridge=NULL disables autonomous output. */
+    now_ms += 205;
+    bridge_valid = true;
     robot.nav_bridge = NULL;
-    now_ms += 4; CmdController_Task(now_ms); MsgCenter_Dispatch();
+    CmdController_Task(now_ms); MsgCenter_Dispatch();
     assert(!gimbal.enabled && !chassis.enabled && !chassis.active_brake);
     bridge_valid = false;
     puts("nyush remote chain: PASS (original registry/decoder/daemon, source provenance, TC/IDLE, snapshot, BUSY retry without abort, command mapping, loss, error and reconnection)");
