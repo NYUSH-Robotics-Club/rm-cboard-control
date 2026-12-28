@@ -43,12 +43,12 @@ static void test_paired_steering(void)
         in.spin_mode = i >= 720;
         in.wz = i < 360 ? 0 : (i % 2 ? .6f : -.6f);
         assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
-        bool paired = !in.wz || in.spin_mode || fabsf(in.vx) <= 1e-6f;
+        bool paired = !in.wz || fabsf(in.vx) <= 1e-6f;
         if (paired) near(remainderf(out.steer_angle[1] - out.steer_angle[0] - 1357, 8192), 0);
         float x, y, z;
         assert(SwerveChassis_EstimateBodyVelocity(cfg, out.drive_speed, out.steer_angle, &x, &y, &z));
         near(x, in.vx); near(y, in.vy);
-        near(z, in.spin_mode && fabsf(in.vx) > 1e-6f ? 0 : in.wz);
+        near(z, in.wz);
         for (unsigned j = 0; j < 2; ++j)
             in.steer_current_ticks[j] = fmodf(out.steer_angle[j] + (j ? 8191 : 1), 8192);
     }
@@ -140,13 +140,14 @@ static void test_swerve(void)
     assert(SwerveChassis_EstimateBodyVelocity(&cfg, out.drive_speed, out.steer_angle, &x, &y, &z));
     near(x, 0); near(y, .55f * 1000 / 4150); near(z, 1000.0f / 4150);
 
-    /* SPIN retains translation priority. Manual steering preserves the twist
-     * ratio when both wheels need to be scaled down to the RPM ceiling. */
+    /* SPIN caps spin RPM to preserve translation headroom while still mixing
+     * spin and longitudinal translation. Manual steering preserves the raw twist ratio. */
     cfg.spin_translate_scale = 1.0f;
     in.spin_mode = true; in.vx = 0.6f; in.vy = 0; in.wz = 1.0f; in.max_drive_speed = 3000;
     assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
     assert(SwerveChassis_EstimateBodyVelocity(&cfg, out.drive_speed, out.steer_angle, &x, &y, &z));
-    near(x, 0.6f); near(y, 0.0f); near(z, 0);
+    float spin_cap = (1.0f - 0.6f) * 3000.0f; /* 1200 RPM spin budget */
+    near(x, 0.6f); near(y, 0.0f); near(z, spin_cap / 2500.0f);
     in.spin_mode = false;
     assert(strategy->compute(&in, &out) == ROBOT_STATUS_OK);
     assert(SwerveChassis_EstimateBodyVelocity(&cfg, out.drive_speed, out.steer_angle, &x, &y, &z));

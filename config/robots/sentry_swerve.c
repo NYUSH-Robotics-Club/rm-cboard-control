@@ -230,8 +230,8 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
         .feedforward = {.velocity_gain = 100.0f, .bias = 0.0f, .output_max = 6000.0f},
         .yaw_control = &s_yaw_control,
         /* 锁角外环按 RPM/tick 回正；速度环按电压原始刻度/RPM 比例反馈，积分时间单位为秒。 */
-        .pid_outer = {1.60f, 0.0f, 0.0f, 80.0f, 0.0f},
-        .pid_inner = {210.0f, 2000.0f, 0.0f, 18000.0f, 12000.0f}
+        .pid_outer = {1.15f, 0.0f, 0.0f, 80.0f, 0.0f},
+        .pid_inner = {185.0f, 750.0f, 0.0f, 18000.0f, 6500.0f}
     },
     {
         DJI_GM(CAN_CHANNEL_2, SENTRY_SMALL_YAW_ID, GM6020_COMMAND_VOLTAGE),

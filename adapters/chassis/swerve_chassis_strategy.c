@@ -89,12 +89,18 @@ static RobotStatus compute(const ChassisKinematicsInput *in, ChassisKinematicsOu
     bool rotate = mix ? (in->spin_mode || fabsf(in->wz) > 0.05f)
                       : (in->spin_mode ? mag <= c->spin_to_translate_deadband : fabsf(in->wz) > 0.1f);
     bool longitudinal = translate && fabsf(in->vx) > 1e-6f;
-    /* 普通转弯叠加各自的切向速度。小陀螺和禁用混合的配置仍沿用平移优先。 */
-    bool turn = longitudinal && rotate && mix && !in->spin_mode;
+    /* 启用混合时，普通组合转弯与小陀螺边转边走都叠加各自切向速度；禁用混合仍按平移优先。 */
+    bool turn = longitudinal && rotate && mix && in->wz != 0.0f;
     if (turn) {
         float scale = c->spin_translate_scale * c->drive_max_rpm;
         float x = in->vx * scale;
-        float spin = fmaxf(-1, fminf(1, in->wz)) * c->spin_drive_rpm;
+        float spin = fmaxf(-1.0f, fminf(1.0f, in->wz)) * c->spin_drive_rpm;
+        if (in->spin_mode) {
+            /* 小陀螺边转边走优先保证平移速度，剩余轮速裕度分配给自转。 */
+            float tx_mag = fminf(1.0f, mag * c->spin_translate_scale);
+            float cap = fmaxf(0.25f, 1.0f - tx_mag) * c->drive_max_rpm;
+            spin = fmaxf(-cap, fminf(cap, spin));
+        }
         for (unsigned i = 0; i < SWERVE_MODULE_COUNT; ++i) {
             const SwerveModuleConfig *m = &c->modules[i];
             /* 切线为 ±Y，先在转子 RPM 单位下合成，再求舵角与轮速。 */
