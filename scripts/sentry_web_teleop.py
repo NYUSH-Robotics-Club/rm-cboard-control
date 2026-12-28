@@ -9,11 +9,15 @@ from collections import deque
 from contextlib import ExitStack
 import csv
 from datetime import datetime
+import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
+import os
 from pathlib import Path
+import pty
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -51,9 +55,10 @@ except ImportError:
 
 try:
     from sentry_bridge import (
-        McuStreamParser, SP_RX_SIZE, SP_TX_SIZE, SX_SIZE, acquire_port_lock,
-        build_sx_frame, crc16_x25, parse_sp_tx_frame, release_port_lock,
-        resolve_serial_port,
+        McuStreamParser, RadarCommandParser, SP_RX_SIZE, SP_TX_SIZE, SX_SIZE,
+        acquire_port_lock, build_radar_telem_frame, build_sx_frame,
+        configure_pty_slave, crc16_x25, install_pty_link, parse_sp_tx_frame,
+        release_port_lock, remove_pty_link, resolve_serial_port, safe_write_fd,
     )
 finally:
     if serial is None:
@@ -68,8 +73,12 @@ SX_FLAG_STOP_SCAN = 0x02
 SX_FLAG_SCAN_ENABLED = 0x04
 SX_FLAG_CHASSIS_FRAME = 0x08
 SX_FLAG_SPIN_MODE = 0x10
+SX_FLAG_RELOCALIZE = 0x20
 SX_FLAG_AUTONOMY = 0x40
+SX_FLAG_NAV_YAW = 0x80
 DRIVE_FRAMES = ("gimbal", "chassis")
+CONTROL_MODES = ("manual", "auto")
+DEFAULT_AUTO_TIMEOUT_S = 0.25
 DEFAULT_SPIN_SPEED = 0.65
 DEFAULT_RATE_HZ = 25.0
 MIN_RATE_HZ = 5.0
@@ -561,11 +570,13 @@ class TeleopController:
 
     def __init__(self, ser, *, rate_hz=DEFAULT_RATE_HZ, max_speed=DEFAULT_MAX_SPEED,
                  heartbeat_timeout_s=DEFAULT_HEARTBEAT_TIMEOUT_S, clock=time.monotonic,
-                 record_dir=DEFAULT_RECORD_DIR, enable_swd_record=None):
+                 record_dir=DEFAULT_RECORD_DIR, enable_swd_record=None,
+                 radar_link=None, auto_timeout_s=DEFAULT_AUTO_TIMEOUT_S):
         self.ser = ser
         self.rate_hz = rate_hz
         self.max_speed = min(max_speed, 1.0)
         self.heartbeat_timeout_s = heartbeat_timeout_s
+        self.auto_timeout_s = auto_timeout_s
         self.clock = clock
         self.changed = threading.Condition()
         self.closed = False
@@ -577,6 +588,7 @@ class TeleopController:
         self.serial_ok = True
         self.serial_error = None
         self.armed = False
+        self.control_mode = "manual"
         self.active_cmd = "disarmed"
         self.velocity = ZERO
         self.drive_frame = "gimbal"
@@ -586,6 +598,17 @@ class TeleopController:
         self.gimbal_scan_active = False
         self.held_keys = ""
         self.held_gimbal_keys = ""
+        self.auto_velocity = ZERO
+        self.auto_flags = SX_FLAG_NONE
+        self.auto_scan_yaw_deg_s = 0.0
+        self.auto_search_pitch_deg = math.nan
+        self.auto_last_cmd_t = 0.0
+        self.auto_last_ctrl_t = 0.0
+        self.auto_rx_frames = 0
+        self.radar_link_requested = radar_link
+        self.radar_master = None
+        self.radar_pty_path = None
+        self.radar_link_path = None
         self.mouse_aim = False
         self.mouse_session = None
         self.mouse_anchor = (0.0, 0.0)
@@ -614,9 +637,25 @@ class TeleopController:
         self.recorder = TeleopRecorder(record_dir, enable_swd=swd_on)
 
     def start(self):
+        if self.radar_link_requested:
+            master_fd, slave_fd = pty.openpty()
+            try:
+                configure_pty_slave(slave_fd)
+                self.radar_pty_path = os.ttyname(slave_fd)
+                self.radar_link_path = install_pty_link(self.radar_link_requested, self.radar_pty_path)
+                os.set_blocking(master_fd, False)
+                self.radar_master = master_fd
+            except BaseException:
+                os.close(master_fd)
+                raise
+            finally:
+                os.close(slave_fd)
         with self.changed:
             self._stop()
-            for target in (self._sender, self._reader):
+            targets = [self._sender, self._reader]
+            if self.radar_master is not None:
+                targets.append(self._radar_reader)
+            for target in targets:
                 thread = threading.Thread(target=target, name=target.__name__)
                 thread.start()
                 self.threads.append(thread)
@@ -630,9 +669,99 @@ class TeleopController:
         self.recorder.stop()
         for thread in self.threads:
             thread.join()
+        remove_pty_link(self.radar_link_path, self.radar_pty_path or "")
+        if self.radar_master is not None:
+            try:
+                os.close(self.radar_master)
+            except OSError:
+                pass
+            self.radar_master = None
         self.ser.close()
 
+    def _radar_reader(self):
+        parser = RadarCommandParser()
+        while not self.closed and self.serial_ok and self.radar_master is not None:
+            try:
+                ready, _, _ = select.select([self.radar_master], [], [], 0.05)
+            except (OSError, ValueError):
+                break
+            if not ready:
+                continue
+            try:
+                chunk = os.read(self.radar_master, 4096)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    continue
+                if exc.errno == errno.EIO:
+                    # Slave side closed; keep PTY alive for next Nav2 session and zero auto cmd.
+                    with self.changed:
+                        self.auto_velocity = ZERO
+                        self.auto_flags = SX_FLAG_NONE
+                        self.auto_scan_yaw_deg_s = 0.0
+                        self.auto_search_pitch_deg = math.nan
+                        self.auto_last_cmd_t = 0.0
+                        self.auto_last_ctrl_t = 0.0
+                    time.sleep(0.05)
+                    continue
+                break
+            if not chunk:
+                continue
+            events = parser.feed(chunk)
+            if not events:
+                continue
+            with self.changed:
+                now = self.clock()
+                for kind, payload in events:
+                    self.auto_rx_frames += 1
+                    if kind == "radar_cmd":
+                        vx, vy, wz, _yaw_deg = payload
+                        self.auto_velocity = clamp_velocity(vx, vy, wz, self.max_speed)
+                        self.auto_last_cmd_t = now
+                    elif kind == "robot_control":
+                        flags, _spin, scan_yaw, search_pitch = payload
+                        self.auto_flags = int(flags) & 0xFF
+                        self.auto_scan_yaw_deg_s = max(
+                            -MAX_GIMBAL_YAW_DEG_S, min(MAX_GIMBAL_YAW_DEG_S, float(scan_yaw))
+                        )
+                        self.auto_search_pitch_deg = float(search_pitch)
+                        self.auto_last_ctrl_t = now
+                if self.armed and self.control_mode == "auto":
+                    self.active_cmd = "auto:nav" if any(self.auto_velocity) else "auto:idle"
+                    self._send()
+                self.changed.notify_all()
+
     def _write(self):
+        now = self.clock()
+        if self.armed and self.control_mode == "auto":
+            cmd_fresh = (now - self.auto_last_cmd_t) <= self.auto_timeout_s
+            ctrl_fresh = (now - self.auto_last_ctrl_t) <= max(self.auto_timeout_s, 0.5)
+            vx, vy, wz = self.auto_velocity if cmd_fresh else ZERO
+            if ctrl_fresh:
+                flags = self.auto_flags
+                yaw_rate = self.auto_scan_yaw_deg_s
+                search_pitch = self.auto_search_pitch_deg
+            else:
+                flags = SX_FLAG_AUTONOMY if cmd_fresh else SX_FLAG_NONE
+                yaw_rate = 0.0
+                search_pitch = math.nan
+            pitch_rate = 0.0
+            mouse_active = False
+            frame = build_sx_frame(vx, vy, wz, flags, yaw_rate, search_pitch, gimbal_pitch_delta=0.0)
+            self.next_tx = now + 1.0 / self.rate_hz
+            if self.ser.write(frame) != SX_SIZE:
+                raise OSError("short SX write")
+            if self._sp_cancel_pending:
+                sp_frame = build_sp_rx_frame(0, self.mouse_smooth_pos[0], 0.0, self.mouse_smooth_pos[1], 0.0)
+                if self.ser.write(sp_frame) != SP_RX_SIZE:
+                    raise OSError("short SP write")
+                self._sp_cancel_pending = False
+                self._mouse_smooth_t = None
+            self.tx_frames += 1
+            self.tx_velocity = (vx, vy, wz)
+            self.tx_gimbal = (yaw_rate, pitch_rate)
+            self.tx_flags = flags
+            return
+
         mouse_active = self.armed and self.mouse_aim
         yaw_rate, pitch_rate = (0.0, 0.0) if (not self.armed or mouse_active) else self.gimbal
         if not self.armed:
@@ -746,6 +875,7 @@ class TeleopController:
         if self.mouse_aim:
             self._sp_cancel_pending = True
         self.armed = False
+        self.control_mode = "manual"
         self.spin = False
         self.mouse_aim = False
         self.mouse_session = None
@@ -754,6 +884,10 @@ class TeleopController:
         self.mouse_smooth_vel = (0.0, 0.0)
         self._mouse_smooth_t = None
         self.velocity = ZERO
+        self.auto_velocity = ZERO
+        self.auto_flags = SX_FLAG_NONE
+        self.auto_scan_yaw_deg_s = 0.0
+        self.auto_search_pitch_deg = math.nan
         self.gimbal = (0.0, 0.0)
         self.held_keys = ""
         self.held_gimbal_keys = ""
@@ -778,9 +912,13 @@ class TeleopController:
     def _expire(self, now):
         # Also run before accepting requests. A delayed heartbeat must never
         # hide a timeout just because the HTTP thread woke before the sender.
-        if self.armed and now - self.last_heartbeat > self.heartbeat_timeout_s:
+        if self.armed and self.control_mode == "manual" and now - self.last_heartbeat > self.heartbeat_timeout_s:
             self.watchdog_tripped = True
             self._stop("watchdog")
+        elif self.armed and self.control_mode == "auto":
+            if now - self.auto_last_cmd_t > self.auto_timeout_s:
+                self.auto_velocity = ZERO
+                self.active_cmd = "auto:idle"
         elif self.pulse_end is not None and now >= self.pulse_end:
             self.pulse_end = None
             self.velocity = ZERO
@@ -796,7 +934,7 @@ class TeleopController:
                 if self.serial_ok and now >= self.next_tx:
                     self._send()
                 deadline = self.next_tx
-                if self.armed:
+                if self.armed and self.control_mode == "manual":
                     deadline = min(deadline, self.last_heartbeat + self.heartbeat_timeout_s)
                 if self.pulse_end is not None:
                     deadline = min(deadline, self.pulse_end)
@@ -820,6 +958,11 @@ class TeleopController:
                                           for k, v in zip(ST_FIELDS, values)}
                         self.st_frames += 1
                         self.st_time = self.clock()
+                    if self.radar_master is not None:
+                        safe_write_fd(
+                            self.radar_master,
+                            build_radar_telem_frame(float(values[0]), float(values[1]), float(values[2])),
+                        )
                 elif kind == "sp" and isinstance(values, (bytes, bytearray)) and len(values) == SP_TX_SIZE:
                     try:
                         _q, yaw_rad, yaw_vel, pitch_rad, pitch_vel = parse_sp_tx_frame(bytes(values))
@@ -876,12 +1019,17 @@ class TeleopController:
                                       self.max_speed)
         else:
             action = data.get("action")
-            if action not in ("arm", "drive", "frame", "spin", "record", *STOP_ACTIONS):
+            if action not in ("arm", "drive", "frame", "spin", "record", "mode", *STOP_ACTIONS):
                 raise ValueError("invalid action")
-            if action == "record":
-                rec_req = data.get("recording")
-                if type(rec_req) is not bool:
+            mode_req = data.get("control_mode")
+            if mode_req is not None and mode_req not in CONTROL_MODES:
+                raise ValueError("control_mode must be 'manual' or 'auto'")
+            if action in ("record", "mode"):
+                rec_req = data.get("recording") if action == "record" else None
+                if action == "record" and type(rec_req) is not bool:
                     raise ValueError("recording must be boolean")
+                if action == "mode" and mode_req is None:
+                    raise ValueError("control_mode is required for mode action")
                 velocity, manual_drive = ZERO, False
                 gimbal, manual_gimbal = (0.0, 0.0), False
                 mouse_req, mouse_sess, mouse_off, mouse_vel = False, None, (0.0, 0.0), (0.0, 0.0)
@@ -925,6 +1073,33 @@ class TeleopController:
                     self.recorder.start(now)
                 elif not rec_req and self.recorder.active:
                     self.recorder.stop()
+            elif action == "mode":
+                if mode_req == "auto":
+                    if not self.serial_ok:
+                        raise Conflict("serial fault")
+                    self.armed = True
+                    self.control_mode = "auto"
+                    self.spin = False
+                    self.mouse_aim = False
+                    self.velocity = ZERO
+                    self.auto_velocity = ZERO
+                    self.auto_flags = SX_FLAG_NONE
+                    self.auto_scan_yaw_deg_s = 0.0
+                    self.auto_search_pitch_deg = math.nan
+                    self.auto_last_cmd_t = 0.0
+                    self.auto_last_ctrl_t = 0.0
+                    self.gimbal = (0.0, 0.0)
+                    self.pulse_end = None
+                    self.watchdog_tripped = False
+                    self.active_cmd = "auto:idle"
+                    self._send()
+                else:
+                    self.control_mode = "manual"
+                    self.auto_velocity = ZERO
+                    self.velocity = ZERO
+                    self.gimbal = (0.0, 0.0)
+                    self.active_cmd = "idle" if self.armed else "disarmed"
+                    self._send()
             elif action == "frame":
                 if self.armed and frame_changed:
                     self._send()
@@ -940,6 +1115,8 @@ class TeleopController:
                     if spin_changed or frame_changed:
                         self._send()
             elif pulse:
+                self.control_mode = "manual"
+                self.auto_velocity = ZERO
                 if self.mouse_aim:
                     self._sp_cancel_pending = True
                     self.mouse_aim = False
@@ -964,6 +1141,15 @@ class TeleopController:
                 self.active_cmd = "idle"
                 self._send()
             elif self.armed and (self.pulse_end is None or manual or data.get("cancel_pulse")):
+                if self.control_mode == "auto":
+                    if manual:
+                        # Any manual WASD/gimbal/mouse input immediately preempts autonomous Nav2.
+                        self.control_mode = "manual"
+                        self.auto_velocity = ZERO
+                    else:
+                        # Passive browser heartbeat while in auto mode must not overwrite auto control.
+                        self.changed.notify_all()
+                        return self._snapshot(now)
                 was_pulse = self.pulse_end is not None
                 self.pulse_end = None
                 if spin_req is not None and spin_req != self.spin:
@@ -1043,7 +1229,11 @@ class TeleopController:
 
     def _snapshot(self, now):
         return {
-            "armed": self.armed, "client": self.client, "sequence": self.sequence,
+            "armed": self.armed, "control_mode": self.control_mode,
+            "radar_link": self.radar_link_path,
+            "auto_rx_frames": self.auto_rx_frames,
+            "auto_fresh": (now - self.auto_last_cmd_t) <= self.auto_timeout_s if self.auto_last_cmd_t > 0 else False,
+            "client": self.client, "sequence": self.sequence,
             "active_cmd": self.active_cmd, "drive_frame": self.drive_frame,
             "spin": self.spin, "spin_speed": self.spin_speed,
             "mouse_aim": self.mouse_aim,
@@ -1082,6 +1272,8 @@ def parse_args(argv=None):
     parser.add_argument("--max-speed", type=float, default=DEFAULT_MAX_SPEED, help="normalized speed cap")
     parser.add_argument("--heartbeat-timeout", type=float, default=DEFAULT_HEARTBEAT_TIMEOUT_S,
                         help="browser timeout in seconds (0.05..5)")
+    parser.add_argument("--radar-link", default=None,
+                        help="optional POSIX PTY symlink for Nav2/Odin autonomous bridge (e.g. /tmp/nyush-rm-sentry-radar)")
     parser.add_argument("--dry-run", action="store_true", help="use in-memory serial only")
     args = parser.parse_args(argv)
     if not 1 <= args.baud <= 0xFFFFFFFF:
@@ -1183,7 +1375,8 @@ class TeleopServer(ThreadingHTTPServer):
                 self.resources.callback(release_port_lock, *acquire_port_lock(port))
                 ser = serial.Serial(port, args.baud, timeout=0.02, write_timeout=0.05)
             self.controller = TeleopController(ser, rate_hz=args.rate, max_speed=args.max_speed,
-                                               heartbeat_timeout_s=args.heartbeat_timeout)
+                                               heartbeat_timeout_s=args.heartbeat_timeout,
+                                               radar_link=getattr(args, "radar_link", None))
             self.resources.callback(self.controller.close)
             self.controller.start()
         except BaseException:
@@ -1286,6 +1479,13 @@ p,footer{color:var(--muted);font-size:13px;margin:12px 0 0}
 <header><h1>Sentry / Chassis & Gimbal</h1><small id="mode">USB CDC</small></header>
 <div class="row warn" id="link" role="status">Connecting…</div>
 <div class="grid"><button id="arm" disabled>ARM</button><button id="stop">E-STOP (Space)</button></div>
+<div class="row" id="ctrl_mode_bar" style="margin:10px 0 0;padding:10px 14px;background:#191b1f;border:1px solid var(--line);border-radius:10px">
+  <div class="grid" style="flex:1.4;gap:6px">
+    <button id="mode_manual" class="active">手动控制 MANUAL (WASD)</button>
+    <button id="mode_auto">自主导航 AUTO (Nav2)</button>
+  </div>
+  <span id="nav_link_info" style="font:600 13px ui-monospace,monospace;color:var(--muted)">Nav2 PTY: OFF</span>
+</div>
 <div class="row" id="rec_bar"><button id="rec_btn">● 开始录制 (REC)</button><span id="rec_info">未录制 · 数据保存到 logs/teleop_recordings/</span></div>
 <main>
 <section><div class="row"><h2>Hold to drive (Chassis)</h2><small id="frame_label">GIMBAL FWD</small></div>
@@ -1339,7 +1539,7 @@ const $ = id => document.getElementById(id);
 const client = window.crypto?.randomUUID?.() ?? Date.now().toString(36)+'-'+Math.random().toString(36).slice(2);
 const url = path => '/'+path+location.search;
 const held = new Set(), gheld = new Set(), cap = Number($('speed').max);
-let seq = 0, rendered = 0, armed = false, pending = false, driveFrame = 'gimbal', spinOn = false, spinSpeed = 0.65, recording = false, lastReply = performance.now();
+let seq = 0, rendered = 0, armed = false, pending = false, controlMode = 'manual', driveFrame = 'gimbal', spinOn = false, spinSpeed = 0.65, recording = false, lastReply = performance.now();
 let mouseFollow = false, mouseLocked = false, mouseDragging = false, mouseSession = 0;
 let mouseYawOff = 0, mousePitchOff = 0, mouseYawVel = 0, mousePitchVel = 0;
 let mouseAnchorYaw = 0, mouseAnchorPitch = 0, liveYaw = null, livePitch = null;
@@ -1652,6 +1852,16 @@ renderFrame('gimbal');
 function render(s) {
   // A late state poll must never restart heartbeats after a local stop.
   if (s.drive_frame) renderFrame(s.drive_frame);
+  if (s.control_mode) {
+    controlMode = s.control_mode;
+    $('mode_manual').classList.toggle('active', controlMode === 'manual');
+    $('mode_auto').classList.toggle('active', controlMode === 'auto');
+  }
+  $('mode_auto').disabled = !s.serial_ok || !s.radar_link;
+  $('nav_link_info').textContent = s.radar_link
+    ? ('Nav2 PTY: '+(s.auto_fresh ? 'LIVE' : 'IDLE')+' ('+(s.auto_rx_frames||0)+' rx)')
+    : 'Nav2 PTY: OFF';
+  $('nav_link_info').className = s.auto_fresh ? 'ok' : '';
   if (typeof s.spin === 'boolean') spinOn = s.spin;
   if (typeof s.spin_speed === 'number') spinSpeed = s.spin_speed;
   controls((armed || pending) && s.armed && s.client === client);
@@ -1705,7 +1915,7 @@ function stop(action='estop', beacon=false) {
   request('command',{action});
 }
 function lost() {
-  if (armed || pending) stop('disarm',true);
+  if ((armed || pending) && controlMode === 'manual') stop('disarm',true);
   banner('LINK LOST · Check connection','bad');
   $('arm').disabled = true;
 }
@@ -1761,6 +1971,8 @@ $('arm').onclick = async () => {
   pending = false;
 };
 $('stop').onclick = () => stop();
+$('mode_manual').onclick = () => request('command', {action:'mode', control_mode:'manual'});
+$('mode_auto').onclick = () => request('command', {action:'mode', control_mode:'auto'});
 $('rec_btn').onclick = () => request('command', {action:'record', recording:!recording});
 document.addEventListener('click',e=>e.target.closest('button')?.blur(),true);
 window.addEventListener('keydown',e=>{
@@ -1807,12 +2019,19 @@ window.addEventListener('keyup',e=>{
   }
   if (held.delete(e.code.slice(3).toLowerCase())) drive();
 });
-window.addEventListener('blur',()=>stop('disarm',true));
-window.addEventListener('pagehide',()=>stop('disarm',true));
-document.addEventListener('visibilitychange',()=>{ if (document.hidden) stop('disarm',true); });
+window.addEventListener('blur',()=>{ if (controlMode === 'manual') stop('disarm',true); });
+window.addEventListener('pagehide',()=>{ if (controlMode === 'manual') stop('disarm',true); });
+document.addEventListener('visibilitychange',()=>{
+  if (document.hidden) {
+    if (controlMode === 'manual') stop('disarm',true);
+  } else {
+    lastReply = performance.now();
+    if (!pending) request('state');
+  }
+});
 setInterval(()=>{
-  if (performance.now()-lastReply > 1000) lost();
-  if (!pending && !document.hidden) armed ? drive() : request('state');
+  if (!document.hidden && performance.now()-lastReply > 1000) lost();
+  if (!pending && !document.hidden) (armed && controlMode === 'manual') ? drive() : request('state');
 },__BEAT_MS__);
 request('state');
 </script>

@@ -705,5 +705,82 @@ class HttpTests(FrameChecks):
         self.assertTrue(all(not t.is_alive() for t in self.server.controller.threads))
 
 
+class AutoModeAndRadarPtyTests(unittest.TestCase):
+    def setUp(self):
+        import os
+        self.os = os
+        self.tmp = tempfile.TemporaryDirectory()
+        self.radar_link = os.path.join(self.tmp.name, "radar_pty")
+        self.ser = web.MockSerial()
+        self.control = web.TeleopController(
+            self.ser,
+            rate_hz=25,
+            max_speed=0.8,
+            heartbeat_timeout_s=0.3,
+            radar_link=self.radar_link,
+            auto_timeout_s=0.15,
+        )
+        self.control.start()
+        self.seq = 0
+
+    def tearDown(self):
+        self.control.close()
+        self.tmp.cleanup()
+
+    def send(self, action="drive", **fields):
+        self.seq += 1
+        return self.control.command({"action": action, "client": "ui", "sequence": self.seq, **fields})
+
+    def test_manual_auto_arbitration_preemption_and_timeout(self):
+        import os
+        from sentry_bridge import build_radar_cmd_frame, build_robot_control_frame
+
+        self.assertTrue(os.path.islink(self.radar_link))
+        fd = os.open(self.radar_link, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            # 1. In manual mode, radar PTY frames are received but MUST NOT drive chassis.
+            self.send("arm")
+            os.write(fd, build_robot_control_frame(0x40, 0.0, 0.0, float("nan")))
+            os.write(fd, build_radar_cmd_frame(0.5, -0.25, 0.0, 0.0))
+            wait_until(lambda: self.control.state()["auto_rx_frames"] >= 2)
+            vx, vy, wz, *_ = parse_sx_frame(self.ser.tx_log[-1])
+            self.assertEqual((vx, vy, wz), (0.0, 0.0, 0.0))
+
+            # 2. Switch to auto mode -> Nav2 radar velocity + A3 flags drive SX frame (clamped to max_speed).
+            st = self.send("mode", control_mode="auto")
+            self.assertEqual(st["control_mode"], "auto")
+            self.assertTrue(st["armed"])
+            os.write(fd, build_robot_control_frame(0x40 | 0x08, 0.0, 0.0, float("nan")))
+            os.write(fd, build_radar_cmd_frame(0.5, -0.25, 0.3, 0.0))
+            wait_until(lambda: abs(parse_sx_frame(self.ser.tx_log[-1])[0] - 0.5) < 1e-4)
+            vx, vy, wz, _yd, _pd, flags, _scan, _sp = parse_sx_frame(self.ser.tx_log[-1])
+            self.assertAlmostEqual(vx, 0.5, places=4)
+            self.assertAlmostEqual(vy, -0.25, places=4)
+            self.assertAlmostEqual(wz, 0.3, places=4)
+            self.assertEqual(flags, 0x48)
+
+            # 3. Any manual WASD input immediately preempts auto -> manual.
+            st = self.send("drive", keys=["s"], speed=0.4)
+            self.assertEqual(st["control_mode"], "manual")
+            vx, vy, wz, *_ = parse_sx_frame(self.ser.tx_log[-1])
+            self.assertAlmostEqual(vx, -0.4, places=4)
+            self.assertAlmostEqual(vy, 0.0, places=4)
+
+            # 4. Back to auto -> stale Nav2 command (> auto_timeout_s) zeroes velocity safely.
+            self.send("mode", control_mode="auto")
+            os.write(fd, build_radar_cmd_frame(0.4, 0.0, 0.0, 0.0))
+            wait_until(lambda: abs(parse_sx_frame(self.ser.tx_log[-1])[0] - 0.4) < 1e-4)
+            time.sleep(0.22)
+            wait_until(lambda: abs(parse_sx_frame(self.ser.tx_log[-1])[0]) < 1e-4)
+            self.assertEqual(self.control.state()["active_cmd"], "auto:idle")
+
+            # 5. E-STOP while in auto disarms and returns to manual.
+            st = self.send("estop")
+            self.assertFalse(st["armed"])
+            self.assertEqual(st["control_mode"], "manual")
+        finally:
+            os.close(fd)
+
+
 if __name__ == "__main__":
     unittest.main()

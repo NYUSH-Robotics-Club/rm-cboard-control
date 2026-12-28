@@ -14,7 +14,7 @@
 
 #define SENTRY_STEER_A_ZERO 5143.0f  /* 正后舵轮 (-R,0) 零点：平行度微调值 1047 + 半圈 4096 ticks。 */
 #define SENTRY_STEER_B_ZERO 6500.0f  /* 正前舵轮偏心反向基准，保持轮面平行度微调值。 */
-#define SENTRY_YAW_FORWARD 6647U     /* 2026-12-23 5 朝向 IMU 速度积分闭环标定（由 6715 微调 -68 ticks / -3.0°） */
+#define SENTRY_YAW_FORWARD 5243U     /* 2026-12-28 双角度IMU闭环标定（1147 翻转 180°/+4096 ticks，对齐 C 板 -Y 枪口正前） */
 #define SENTRY_SMALL_YAW_CENTER 4114U /* 实测硬限位 3802(右)..4426(左)，受机构遮挡总行程 27.4° (±13.7°) */
 #define SENTRY_PITCH_ZERO 5549.0f     /* 实测 IMU pitch=0.0° 水平编码 */
 #define SENTRY_PITCH_MIN 5495.0f      /* 主动运动下限：实测下限 5449 + 2° 安全余量 */
@@ -230,8 +230,8 @@ static const MotorConfig_t g_motor_configs_sentry_swerve[] = {
         .feedforward = {.velocity_gain = 100.0f, .bias = 0.0f, .output_max = 6000.0f},
         .yaw_control = &s_yaw_control,
         /* 锁角外环按 RPM/tick 回正；速度环按电压原始刻度/RPM 比例反馈，积分时间单位为秒。 */
-        .pid_outer = {0.60f, 0.01f, 0.0f, 80.0f, 0.0f},
-        .pid_inner = {160.0f, 850.0f, 0.0f, 18000.0f, 4500.0f}
+        .pid_outer = {1.60f, 0.0f, 0.0f, 80.0f, 0.0f},
+        .pid_inner = {210.0f, 2000.0f, 0.0f, 18000.0f, 12000.0f}
     },
     {
         DJI_GM(CAN_CHANNEL_2, SENTRY_SMALL_YAW_ID, GM6020_COMMAND_VOLTAGE),

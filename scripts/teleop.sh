@@ -33,4 +33,5 @@ exec "${PYTHON}" -u "${REPO_DIR}/scripts/sentry_web_teleop.py" \
     --web-port 8799 \
     --rate 50 \
     --heartbeat-timeout 0.8 \
+    --radar-link /tmp/nyush-rm-sentry-radar \
     "$@"

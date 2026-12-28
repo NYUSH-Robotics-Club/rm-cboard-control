@@ -157,6 +157,13 @@ def _read_axis_sign(env_name: str, default: float) -> float:
 
 BRIDGE_VX_SIGN = _read_axis_sign("SENTRY_BRIDGE_VX_SIGN", 1.0)
 BRIDGE_VY_SIGN = _read_axis_sign("SENTRY_BRIDGE_VY_SIGN", 1.0)
+# sentry_swerve firmware sets sp_yaw_sign = -1 (wire SP +yaw is CW); invert to
+# ROS REP-103 CCW-positive (+Z up) when publishing TF.
+BRIDGE_SP_YAW_SIGN = _read_axis_sign("SENTRY_BRIDGE_SP_YAW_SIGN", -1.0)
+
+
+def sp_wire_yaw_to_ros_yaw(yaw_rad: float) -> float:
+    return BRIDGE_SP_YAW_SIGN * float(yaw_rad)
 
 
 def bridge_to_mcu_velocity(vx: float, vy: float, wz: float) -> tuple[float, float, float]:
@@ -1123,7 +1130,7 @@ class RadarBridge:
                 if isinstance(payload, bytes) and len(payload) == SP_TX_SIZE:
                     try:
                         _q, yaw_rad, _yaw_vel, _pitch_rad, _pitch_vel = parse_sp_tx_frame(payload)
-                        self.telemetry_pub.publish_body_tf(yaw_rad)
+                        self.telemetry_pub.publish_body_tf(sp_wire_yaw_to_ros_yaw(yaw_rad))
                     except ValueError:
                         pass
                 safe_write_fd(self.vision_master, payload if isinstance(payload, bytes) else b"")
@@ -1327,6 +1334,7 @@ def run_self_test() -> int:
 
     assert bridge_to_mcu_velocity(0.8, -0.2, 1200.0) == (0.8, -0.2, 1200.0)
     assert mcu_to_bridge_velocity(0.8, -0.2, 1200.0) == (0.8, -0.2, 1200.0)
+    assert abs(sp_wire_yaw_to_ros_yaw(0.25) - (BRIDGE_SP_YAW_SIGN * 0.25)) < 1e-9
 
     st = build_st_frame(0.8, -0.2, 1200.0, 0.7, -0.1, 1190.0, 0x03, 0x04, 220, 107, 600, 35, 1, 1)
     assert all(

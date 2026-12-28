@@ -59,7 +59,7 @@ PATH="$HOME/.local/opt/rm-firmware/openocd-0.12.0-7/xpack-openocd-0.12.0-7/bin:$
 2. **标定舵向零点**：用直尺贴齐两舵轮，使两轮滚动方向平行于 **A → B**（底盘 `+X`），并确认轴心到轮心的偏心向量相反，记录静止编码器均值写入 `SENTRY_STEER_A_ZERO`、`SENTRY_STEER_B_ZERO`。
 3. **标定舵向极性**：俯视逆时针手转两舵轮，若编码器增大则 `steer_ccw_sign = 1`，减小则 `-1`（两轮必须一致；由 CAD 预判两轮均朝下安装，极性相同）。
 4. **标定驱动轮方向**：沿刚刚摆好的 B→A 正方向手滚两轮，看 `0x201`/`0x202` 的 `speed_rpm` 符号；若为负，把对应电机的 `.direction` 设为 `-1`（注意：舵向 6020 的 `.direction` 必须保持 `+1`，极性只由 `steer_ccw_sign` 控制）。
-5. **标定大 Yaw 零点与方向**：把大 Yaw 转到与底盘 `+X`（B→A）同向，记录 `0x207` 写入 `SENTRY_YAW_FORWARD`；俯视逆时针转大 Yaw，看编码器增减确定 `s_chassis_follow.yaw_ccw_sign`。
+5. **标定大 Yaw 零点与方向**：把大 Yaw 转到与底盘 `+X`（A→B，A 后 B 前）同向，记录 `0x207` 写入 `SENTRY_YAW_FORWARD`；俯视逆时针转大 Yaw，看编码器增减确定 `s_chassis_follow.yaw_ccw_sign`。
 
 #### 离线分析
 
