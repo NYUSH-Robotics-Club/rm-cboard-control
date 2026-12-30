@@ -65,10 +65,11 @@ def _try_enable_ros2() -> bool:
 
     def _do_imports() -> bool:
         try:
-            global rclpy, Odometry, TransformStamped, TransformBroadcaster
+            global rclpy, Float32, Odometry, TransformStamped, TransformBroadcaster
             import rclpy
             from geometry_msgs.msg import TransformStamped
             from nav_msgs.msg import Odometry
+            from std_msgs.msg import Float32
             from tf2_ros import TransformBroadcaster
         except ImportError:
             return False
@@ -111,6 +112,7 @@ def _try_enable_ros2() -> bool:
 SP_HEADER = b"SP"
 SX_HEADER = b"SX"
 ST_HEADER = b"ST"
+SY_HEADER = b"SY"
 
 RADAR_CMD_HEADER = b"\xA5\x5A"
 RADAR_TELEM_HEADER = b"\xA6\x6A"
@@ -122,6 +124,7 @@ SP_RX_SIZE = 29
 SP_TX_SIZE = 43
 SX_SIZE = 33
 ST_SIZE = 39
+SY_SIZE = 10
 RADAR_FRAME_SIZE = 19
 ROBOT_CTRL_FRAME_SIZE = 16
 GAME_STATUS_FRAME_SIZE = 6
@@ -140,6 +143,7 @@ DEFAULT_LOCK_DIR = "/tmp"
 SENTRY_BRIDGE_DEBUG = os.environ.get("SENTRY_BRIDGE_DEBUG", "").lower() not in ("", "0", "false", "no")
 ROS2_RUNTIME_AVAILABLE = _try_enable_ros2()
 DEFAULT_CHASSIS_ODOM_TOPIC = os.environ.get("SENTRY_CHASSIS_ODOM_TOPIC", "/chassis_odom")
+DEFAULT_MINOR_YAW_TOPIC = os.environ.get("SENTRY_MINOR_YAW_TOPIC", "/sentry/minor_yaw_rad")
 DEFAULT_ODOM_FRAME = os.environ.get("SENTRY_CHASSIS_ODOM_FRAME", "odom")
 DEFAULT_BASE_FRAME = os.environ.get("SENTRY_CHASSIS_BASE_FRAME", "base_footprint")
 DEFAULT_LIDAR_FRAME = os.environ.get("SENTRY_CHASSIS_LIDAR_FRAME", "body_feedback")
@@ -331,6 +335,22 @@ def parse_st_frame(
     )
 
 
+def build_sy_frame(minor_yaw_rad: float, valid: bool = True) -> bytes:
+    payload = struct.pack("<2sfBB", SY_HEADER, float(minor_yaw_rad), 1 if valid else 0, 0)
+    return payload + struct.pack("<H", crc16_x25(payload))
+
+
+def parse_sy_frame(frame: bytes) -> tuple[float, bool]:
+    if len(frame) != SY_SIZE or frame[:2] != SY_HEADER:
+        raise ValueError("invalid SY frame")
+    if crc16_x25(frame[:-2]) != struct.unpack("<H", frame[-2:])[0]:
+        raise ValueError("invalid SY CRC16")
+    _, minor_yaw_rad, flags, _ = struct.unpack("<2sfBB", frame[:-2])
+    if not math.isfinite(minor_yaw_rad):
+        raise ValueError("non-finite SY minor_yaw_rad")
+    return float(minor_yaw_rad), bool(flags & 0x01)
+
+
 def build_radar_cmd_frame(vx: float, vy: float, wz: float, yaw_deg: float) -> bytes:
     payload = struct.pack("<2s4f", RADAR_CMD_HEADER, vx, vy, wz, yaw_deg)
     return payload + bytes([crc8(payload)])
@@ -471,6 +491,7 @@ class Ros2TelemetryPublisher:
         self.lidar_frame = lidar_frame
         self.node = None
         self.odom_pub = None
+        self.minor_yaw_pub = None
         self.tf_broadcaster = None
         self.last_mono_s: float | None = None
         self.x = 0.0
@@ -492,6 +513,7 @@ class Ros2TelemetryPublisher:
             self._owns_rclpy = True
         self.node = rclpy.create_node("sentry_bridge_ros")
         self.odom_pub = self.node.create_publisher(Odometry, self.odom_topic, 10)
+        self.minor_yaw_pub = self.node.create_publisher(Float32, DEFAULT_MINOR_YAW_TOPIC, 10)
         self.tf_broadcaster = TransformBroadcaster(self.node)
         self.publish_body_tf(0.0)
         self.publish_chassis_odom(0.0, 0.0, 0.0)
@@ -533,6 +555,15 @@ class Ros2TelemetryPublisher:
 
     def _stamp(self):
         return self.node.get_clock().now().to_msg()
+
+    def publish_minor_yaw(self, minor_yaw_rad: float) -> None:
+        with self._publish_lock:
+            if self.node is None or self.minor_yaw_pub is None:
+                return
+            msg = Float32()
+            msg.data = float(minor_yaw_rad)
+            self.minor_yaw_pub.publish(msg)
+            self.pump_ros()
 
     def publish_body_tf(self, yaw_rad: float) -> None:
         with self._publish_lock:
@@ -708,6 +739,20 @@ class McuStreamParser:
                 if crc16_x25(st_frame[:-2]) == struct.unpack("<H", st_frame[-2:])[0]:
                     events.append(("st", parse_st_frame(st_frame)))
                     del self.buffer[:ST_SIZE]
+                else:
+                    del self.buffer[0]
+                continue
+
+            if frame_type == ord("Y"):
+                if len(self.buffer) < SY_SIZE:
+                    break
+                sy_frame = bytes(self.buffer[:SY_SIZE])
+                if crc16_x25(sy_frame[:-2]) == struct.unpack("<H", sy_frame[-2:])[0]:
+                    try:
+                        events.append(("sy", parse_sy_frame(sy_frame)))
+                    except ValueError:
+                        pass
+                    del self.buffer[:SY_SIZE]
                 else:
                     del self.buffer[0]
                 continue
@@ -1134,6 +1179,10 @@ class RadarBridge:
                     except ValueError:
                         pass
                 safe_write_fd(self.vision_master, payload if isinstance(payload, bytes) else b"")
+            elif kind == "sy":
+                minor_yaw_rad, minor_yaw_valid = payload  # type: ignore[misc]
+                if minor_yaw_valid:
+                    self.telemetry_pub.publish_minor_yaw(float(minor_yaw_rad))
             elif kind == "st":
                 (
                     cmd_vx,
@@ -1328,6 +1377,11 @@ def run_self_test() -> int:
     sx = build_sx_frame(0.4, -0.3, 12.0, sx_flags, 120.0, -5.0)
     parsed_sx = parse_sx_frame(sx)
     assert all(abs(a - b) < 1e-6 for a, b in zip(parsed_sx[:5], (0.4, -0.3, 12.0, 0.0, 0.0)))
+
+    sy = build_sy_frame(0.125, True)
+    parsed_sy = mcu_parser.feed(sy)
+    assert len(parsed_sy) == 1 and parsed_sy[0][0] == "sy"
+    assert abs(parsed_sy[0][1][0] - 0.125) < 1e-6 and parsed_sy[0][1][1] is True
     assert parsed_sx[5] == sx_flags
     assert abs(parsed_sx[6] - 120.0) < 1e-6
     assert abs(parsed_sx[7] + 5.0) < 1e-6

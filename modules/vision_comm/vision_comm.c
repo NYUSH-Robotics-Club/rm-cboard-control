@@ -287,6 +287,9 @@ bool VisionComm_GetSentryCommand(SentryBridgeCommand *command)
     return command->valid;
 }
 
+static float s_minor_yaw_rad;
+static bool s_minor_yaw_valid;
+
 /* Both telemetry producers and the IMU sender run in control dispatch. */
 void VisionComm_SetSentryCommandTelemetry(float cmd_vx, float cmd_vy, float cmd_wz)
 {
@@ -302,14 +305,30 @@ void VisionComm_SetSentryMeasuredVelocity(float real_vx, float real_vy, float re
     sentry_telemetry.real_wz = real_wz;
 }
 
+void VisionComm_SetSentryMinorYaw(float minor_yaw_rad, bool valid)
+{
+    if (valid && isfinite(minor_yaw_rad)) {
+        s_minor_yaw_rad = minor_yaw_rad;
+        s_minor_yaw_valid = true;
+    } else {
+        s_minor_yaw_rad = 0.0f;
+        s_minor_yaw_valid = false;
+    }
+}
+
 void VisionComm_SendSentryTelemetry(void)
 {
     /* CDC retains the buffer until transfer completion. */
-    static uint8_t frames[2][SENTRY_BRIDGE_ST_SIZE];
+    static uint8_t frames[2][SENTRY_BRIDGE_ST_SIZE + SENTRY_BRIDGE_SY_SIZE];
     static unsigned next;
-    if (s_nav && s_nav->send_st_telemetry && s_sentry_rx_seen &&
-        SentryBridge_BuildSt(&sentry_telemetry, frames[next], sizeof(frames[next])) &&
-        BspUsb_Write(frames[next], sizeof(frames[next]))) {
+    if (!s_nav || !s_nav->send_st_telemetry || !s_sentry_rx_seen) return;
+    size_t len = SentryBridge_BuildSt(&sentry_telemetry, frames[next], sizeof(frames[next]));
+    if (!len) return;
+    if (s_minor_yaw_valid && isfinite(s_minor_yaw_rad)) {
+        len += SentryBridge_BuildSy(
+            s_minor_yaw_rad, true, frames[next] + len, sizeof(frames[next]) - len);
+    }
+    if (BspUsb_Write(frames[next], (uint16_t)len)) {
         next ^= 1U;
     }
 }

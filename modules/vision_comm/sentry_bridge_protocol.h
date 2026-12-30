@@ -7,6 +7,7 @@
 
 #define SENTRY_BRIDGE_SX_SIZE 33U
 #define SENTRY_BRIDGE_ST_SIZE 39U
+#define SENTRY_BRIDGE_SY_SIZE 10U
 #define SENTRY_BRIDGE_SP_RX_SIZE 29U
 #define SENTRY_BRIDGE_SP_TX_SIZE 43U
 #define SENTRY_BRIDGE_CMD_TIMEOUT_MS 250U
@@ -66,6 +67,8 @@ uint16_t SentryBridge_Crc16X25(const uint8_t *data, size_t length);
 bool SentryBridge_ParseSx(const uint8_t *frame, size_t length,
                            SentryBridgeCommand *command, uint32_t now_ms);
 size_t SentryBridge_BuildSt(const SentryBridgeTelemetry *telemetry,
+                            uint8_t *frame, size_t capacity);
+size_t SentryBridge_BuildSy(float minor_yaw_rad, bool valid,
                             uint8_t *frame, size_t capacity);
 bool SentryBridge_ParseSp(const uint8_t *frame, size_t length,
                           SentrySpVisionCommand *command);

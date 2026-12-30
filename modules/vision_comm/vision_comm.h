@@ -145,6 +145,7 @@ void VisionComm_RxCallback(uint8_t *buf, uint32_t len);
 bool VisionComm_GetSentryCommand(SentryBridgeCommand *command);
 void VisionComm_SetSentryCommandTelemetry(float vx, float vy, float wz);
 void VisionComm_SetSentryMeasuredVelocity(float vx, float vy, float wz);
+void VisionComm_SetSentryMinorYaw(float minor_yaw_rad, bool valid);
 void VisionComm_SendSentryTelemetry(void);
 
 /**

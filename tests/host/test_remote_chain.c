@@ -28,6 +28,8 @@ static bool bridge_valid;
 static float cmd_vx;
 void VisionComm_SetSentryCommandTelemetry(float vx, float vy, float wz)
 { cmd_vx = vx; (void)vy; (void)wz; }
+void VisionComm_SetSentryMinorYaw(float minor_yaw_rad, bool valid)
+{ (void)minor_yaw_rad; (void)valid; }
 static SentryBridgeCommand bridge_command;
 bool VisionComm_GetSentryCommand(SentryBridgeCommand *command)
 {

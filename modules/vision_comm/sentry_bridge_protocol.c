@@ -97,6 +97,19 @@ size_t SentryBridge_BuildSt(const SentryBridgeTelemetry *telemetry,
     return SENTRY_BRIDGE_ST_SIZE;
 }
 
+size_t SentryBridge_BuildSy(float minor_yaw_rad, bool valid,
+                            uint8_t *frame, size_t capacity)
+{
+    if (!frame || capacity < SENTRY_BRIDGE_SY_SIZE || !isfinite(minor_yaw_rad)) return 0U;
+    frame[0] = 'S';
+    frame[1] = 'Y';
+    write_f32(frame + 2U, minor_yaw_rad);
+    frame[6] = valid ? 1U : 0U;
+    frame[7] = 0U;
+    write_u16(frame + 8U, SentryBridge_Crc16X25(frame, 8U));
+    return SENTRY_BRIDGE_SY_SIZE;
+}
+
 bool SentryBridge_ParseSp(const uint8_t *frame, size_t length,
                           SentrySpVisionCommand *command)
 {

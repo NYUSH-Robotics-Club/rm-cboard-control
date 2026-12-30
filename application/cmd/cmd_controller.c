@@ -36,6 +36,8 @@ static uint32_t s_neutral_since_ms;
 static bool s_autonomous_route_active;
 static bool s_chassis_hold_valid;
 static float s_chassis_hold_yaw_deg;
+static bool s_minor_yaw_valid;
+static float s_minor_yaw_rad;
 /* 派发上下文独占；计数是已交付消息，不是UART接收帧数。 */
 static uint32_t s_rc_sequence, s_rc_dispatch_ms, s_route_sequence;
 
@@ -66,6 +68,8 @@ static void update_yaw_heading(void) {
     s_input.encoder_follow = follow != NULL;
     s_input.yaw_heading_valid = false;
     s_input.yaw_speed_valid = false;
+    s_minor_yaw_valid = false;
+    s_minor_yaw_rad = 0.0f;
     memset(&s_big_yaw_heading, 0, sizeof(s_big_yaw_heading));
     if (!follow || follow->yaw_forward_ticks >= 8192U ||
         (follow->yaw_ccw_sign != 1 && follow->yaw_ccw_sign != -1)) return;
@@ -96,9 +100,11 @@ static void update_yaw_heading(void) {
             !isfinite(snapshot.speed) || !yaw_snapshot(MOTOR_ROLE_GIMBAL_YAW_MINOR, &minor) ||
             !isfinite(minor.speed)) return;
         float offset = remainderf(minor.position - dy->minor_center_ticks, 8192.0f);
+        float minor_deg = offset * (360.0f / 8192.0f) * dy->minor_ccw_sign;
+        s_minor_yaw_rad = minor_deg * 0.0174532925f;
+        s_minor_yaw_valid = isfinite(s_minor_yaw_rad);
         /* yaw_relative_deg 为底盘相对小 Yaw（枪口）的逆时针角；小 yaw 逆时针转时底盘相对角减小。 */
-        s_input.yaw_relative_deg = normalize_angle_180(s_input.yaw_relative_deg -
-            offset * (360.0f / 8192.0f) * dy->minor_ccw_sign);
+        s_input.yaw_relative_deg = normalize_angle_180(s_input.yaw_relative_deg - minor_deg);
         /* 合成航向的有效期取决于较旧的反馈，毫秒计数可回绕。 */
         if ((int32_t)(minor.feedback_timestamp_ms - snapshot.feedback_timestamp_ms) < 0)
             s_input.yaw_feedback_ms = minor.feedback_timestamp_ms;
@@ -168,6 +174,8 @@ void CmdController_Init(void) {
     s_autonomous_route_active = false;
     s_chassis_hold_valid = false;
     s_chassis_hold_yaw_deg = 0.0f;
+    s_minor_yaw_valid = false;
+    s_minor_yaw_rad = 0.0f;
     s_rc_sequence = s_rc_dispatch_ms = s_route_sequence = 0U;
     CommandRouter_Init(&s_router);
 
@@ -444,6 +452,7 @@ void CmdController_Task(uint32_t current_tick) {
     if (nav && nav->enabled) {
         VisionComm_SetSentryCommandTelemetry(s_output.chassis.vx, s_output.chassis.vy,
                                               s_output.chassis.wz);
+        VisionComm_SetSentryMinorYaw(s_minor_yaw_rad, s_minor_yaw_valid);
     }
 
     /* 把本次路由实际使用的输入随结果发送，避免与下一条RC消息错配。 */
