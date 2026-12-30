@@ -77,6 +77,17 @@ SX_FLAG_SPIN_MODE = 0x10
 SX_FLAG_RELOCALIZE = 0x20
 SX_FLAG_AUTONOMY = 0x40
 SX_FLAG_NAV_YAW = 0x80
+SF_HEADER = b"SF"
+SF_SIZE = 6
+SF_FLAG_FRICTION = 0x01
+SF_FLAG_FEED = 0x02
+
+
+def build_sf_frame(friction_enabled: bool, feed_enabled: bool) -> bytes:
+    """6-byte SF frame ('S','F', flags, 0, crc16_x25) for hold-to-fire control."""
+    flags = (SF_FLAG_FRICTION if friction_enabled else 0) | (SF_FLAG_FEED if feed_enabled else 0)
+    payload = struct.pack("<2sBB", SF_HEADER, flags, 0)
+    return payload + struct.pack("<H", crc16_x25(payload))
 DRIVE_FRAMES = ("gimbal", "chassis")
 CONTROL_MODES = ("manual", "auto")
 DEFAULT_AUTO_TIMEOUT_S = 0.25
@@ -667,6 +678,8 @@ class TeleopController:
         self.drive_frame = "gimbal"
         self.spin = False
         self.spin_speed = DEFAULT_SPIN_SPEED
+        self.firing = False
+        self._sf_was_active = False
         self.gimbal = (0.0, 0.0)
         self.gimbal_scan_active = False
         self.held_keys = ""
@@ -871,6 +884,12 @@ class TeleopController:
         self.next_tx = self.clock() + 1.0 / self.rate_hz
         if self.ser.write(frame) != SX_SIZE:
             raise OSError("short SX write")
+        fire_active = self.armed and self.control_mode == "manual" and self.firing
+        if fire_active or self._sf_was_active:
+            sf_frame = build_sf_frame(fire_active, fire_active)
+            if self.ser.write(sf_frame) != SF_SIZE:
+                raise OSError("short SF write")
+            self._sf_was_active = fire_active
         if mouse_active:
             now = self.clock()
             dt = 0.0 if self._mouse_smooth_t is None else max(0.0, now - self._mouse_smooth_t)
@@ -962,6 +981,7 @@ class TeleopController:
         self.armed = False
         self.control_mode = "manual"
         self.spin = False
+        self.firing = False
         self.mouse_aim = False
         self.mouse_session = None
         self.mouse_offset = (0.0, 0.0)
@@ -1112,15 +1132,18 @@ class TeleopController:
                                       self.max_speed)
         else:
             action = data.get("action")
-            if action not in ("arm", "drive", "frame", "spin", "record", "mode", *STOP_ACTIONS):
+            if action not in ("arm", "drive", "frame", "spin", "fire", "record", "mode", *STOP_ACTIONS):
                 raise ValueError("invalid action")
             mode_req = data.get("control_mode")
             if mode_req is not None and mode_req not in CONTROL_MODES:
                 raise ValueError("control_mode must be 'manual' or 'auto'")
-            if action in ("record", "mode"):
+            if action in ("record", "mode", "fire"):
                 rec_req = data.get("recording") if action == "record" else None
+                fire_req = data.get("firing") if action == "fire" else None
                 if action == "record" and type(rec_req) is not bool:
                     raise ValueError("recording must be boolean")
+                if action == "fire" and type(fire_req) is not bool:
+                    raise ValueError("firing must be boolean")
                 if action == "mode" and mode_req is None:
                     raise ValueError("control_mode is required for mode action")
                 velocity, manual_drive = ZERO, False
@@ -1166,6 +1189,12 @@ class TeleopController:
                     self.recorder.start(now)
                 elif not rec_req and self.recorder.active:
                     self.recorder.stop()
+            elif action == "fire":
+                if fire_req and (not self.armed or self.control_mode != "manual"):
+                    raise Conflict("arm in manual mode before firing")
+                if fire_req != self.firing:
+                    self.firing = bool(fire_req)
+                    self._send()
             elif action == "mode":
                 if mode_req == "auto":
                     if not self.serial_ok:
@@ -1173,6 +1202,7 @@ class TeleopController:
                     self.armed = True
                     self.control_mode = "auto"
                     self.spin = False
+                    self.firing = False
                     self.mouse_aim = False
                     self.velocity = ZERO
                     self.auto_velocity = ZERO
@@ -1328,7 +1358,7 @@ class TeleopController:
             "auto_fresh": (now - self.auto_last_cmd_t) <= self.auto_timeout_s if self.auto_last_cmd_t > 0 else False,
             "client": self.client, "sequence": self.sequence,
             "active_cmd": self.active_cmd, "drive_frame": self.drive_frame,
-            "spin": self.spin, "spin_speed": self.spin_speed,
+            "spin": self.spin, "spin_speed": self.spin_speed, "firing": self.firing,
             "mouse_aim": self.mouse_aim,
             "mouse_target_yaw_deg": wrap_deg(self.mouse_target[0]) if self.mouse_aim else None,
             "mouse_target_pitch_deg": self.mouse_target[1] if self.mouse_aim else None,
@@ -1580,6 +1610,10 @@ p,footer{color:var(--muted);font-size:13px;margin:12px 0 0}
   <span id="nav_link_info" style="font:600 13px ui-monospace,monospace;color:var(--muted)">Nav2 PTY: OFF</span>
 </div>
 <div class="row" id="rec_bar"><button id="rec_btn">● 开始录制 (REC)</button><span id="rec_info">未录制 · 数据保存到 logs/teleop_recordings/</span></div>
+<div class="row" id="fire_bar" style="margin:10px 0 0;padding:10px 14px;background:#191b1f;border:1px solid var(--line);border-radius:10px">
+  <button id="fire_btn" style="flex:1;background:#3a1919;border-color:#7a2e2e" disabled>🔥 长按发射 FIRE (按住按钮或 V 键)</button>
+  <span id="fire_info" style="font:600 13px ui-monospace,monospace;color:var(--muted)">待机 · 松开即停</span>
+</div>
 <main>
 <section><div class="row"><h2>Hold to drive (Chassis)</h2><small id="frame_label">GIMBAL FWD</small></div>
 <div id="frame_btns" class="grid" style="margin-bottom:10px;gap:6px">
@@ -1632,7 +1666,7 @@ const $ = id => document.getElementById(id);
 const client = window.crypto?.randomUUID?.() ?? Date.now().toString(36)+'-'+Math.random().toString(36).slice(2);
 const url = path => '/'+path+location.search;
 const held = new Set(), gheld = new Set(), cap = Number($('speed').max);
-let seq = 0, rendered = 0, armed = false, pending = false, controlMode = 'manual', driveFrame = 'gimbal', spinOn = false, spinSpeed = 0.65, recording = false, lastReply = performance.now();
+let seq = 0, rendered = 0, armed = false, pending = false, controlMode = 'manual', driveFrame = 'gimbal', spinOn = false, spinSpeed = 0.65, recording = false, firingOn = false, lastReply = performance.now();
 let mouseFollow = false, mouseLocked = false, mouseDragging = false, mouseSession = 0;
 let mouseYawOff = 0, mousePitchOff = 0, mouseYawVel = 0, mousePitchVel = 0;
 let mouseAnchorYaw = 0, mouseAnchorPitch = 0, liveYaw = null, livePitch = null;
@@ -1957,6 +1991,14 @@ function render(s) {
   $('nav_link_info').className = s.auto_fresh ? 'ok' : '';
   if (typeof s.spin === 'boolean') spinOn = s.spin;
   if (typeof s.spin_speed === 'number') spinSpeed = s.spin_speed;
+  if (typeof s.firing === 'boolean') {
+    firingOn = s.firing;
+    $('fire_btn').style.background = firingOn ? '#c62828' : '#3a1919';
+    $('fire_btn').textContent = firingOn ? '🔥 发射中 FIRING… (松开停止)' : '🔥 长按发射 FIRE (按住按钮或 V 键)';
+    $('fire_info').textContent = firingOn ? '发射中 · 摩擦轮 ±7500 / 拨弹 +1000' : '待机 · 松开即停';
+    $('fire_info').className = firingOn ? 'bad' : '';
+  }
+  $('fire_btn').disabled = !(armed && controlMode === 'manual' && s.serial_ok);
   controls((armed || pending) && s.armed && s.client === client);
   $('arm').disabled = !s.serial_ok;
   $('mode').textContent = (s.dry_run ? 'DRY RUN' : 'USB CDC')+' · '+s.rate_hz+' Hz';
@@ -2067,6 +2109,32 @@ $('stop').onclick = () => stop();
 $('mode_manual').onclick = () => request('command', {action:'mode', control_mode:'manual'});
 $('mode_auto').onclick = () => request('command', {action:'mode', control_mode:'auto'});
 $('rec_btn').onclick = () => request('command', {action:'record', recording:!recording});
+function setFiring(on) {
+  const next = Boolean(on) && armed && controlMode === 'manual';
+  if (next === firingOn && !next) return;
+  firingOn = next;
+  request('command', {action:'fire', firing:next});
+}
+const fireBtn = $('fire_btn');
+fireBtn.addEventListener('pointerdown', e => {
+  if (fireBtn.disabled) return;
+  e.preventDefault();
+  fireBtn.setPointerCapture?.(e.pointerId);
+  setFiring(true);
+});
+for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+  fireBtn.addEventListener(ev, () => setFiring(false));
+}
+window.addEventListener('blur', () => { if (firingOn) setFiring(false); });
+document.addEventListener('visibilitychange', () => { if (document.hidden && firingOn) setFiring(false); });
+window.addEventListener('keydown', e => {
+  if (e.code === 'KeyV' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (armed && controlMode === 'manual') { e.preventDefault(); setFiring(true); }
+  }
+});
+window.addEventListener('keyup', e => {
+  if (e.code === 'KeyV' && firingOn) { e.preventDefault(); setFiring(false); }
+});
 document.addEventListener('click',e=>e.target.closest('button')?.blur(),true);
 window.addEventListener('keydown',e=>{
   if (e.code === 'Space') {

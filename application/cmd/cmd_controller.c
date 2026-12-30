@@ -355,6 +355,9 @@ void CmdController_Task(uint32_t current_tick) {
     bool sentry_online = nav && nav->enabled && VisionComm_GetSentryCommand(&sentry_command);
     bool autonomous = sentry_online && nav->allow_autonomy_without_rc &&
         (sentry_command.control_flags & SX_AUTONOMY) != 0U;
+    SentryBridgeFireCommand fire_command = {0};
+    bool fire_online = nav && nav->enabled && VisionComm_GetSentryFireCommand(&fire_command);
+    bool fire_requested = fire_online && (fire_command.friction_enabled || fire_command.feed_enabled);
     /* Latch the pre-cycle arm state: recovery must still publish one disabled
      * cycle even if TryArm succeeds below. */
     bool outputs_armed_for_cycle = BspCan_OutputsArmed();
@@ -376,6 +379,7 @@ void CmdController_Task(uint32_t current_tick) {
             fabsf(sentry_command.wz) < 0.001f &&
             fabsf(sentry_command.gimbal_pitch_delta) < 0.001f &&
             (sentry_command.control_flags & SX_SPIN_MODE) == 0U &&
+            !fire_requested &&
             ((sentry_command.control_flags & SX_SCAN_ENABLED) == 0U ||
              (isfinite(sentry_command.scan_yaw_rate_deg_s) &&
               fabsf(sentry_command.scan_yaw_rate_deg_s) < 0.001f))) neutral = true;
@@ -437,8 +441,13 @@ void CmdController_Task(uint32_t current_tick) {
     }
     s_input.vision_updated = false;
     if (!remote_online) {
+        /* 无 RC 时默认禁能发射；仅在自主授权且已解锁时接受新鲜 SF 长按发射帧。 */
         s_output.shooter = (ShootCmd){0};
         s_router.shooter_down_seen = false;
+        if (autonomous && outputs_armed_for_cycle && fire_online) {
+            s_output.shooter.friction_enabled = fire_command.friction_enabled;
+            s_output.shooter.feed_enabled = fire_command.feed_enabled;
+        }
     }
 
     if (sentry_online && route_input.remote_online) {

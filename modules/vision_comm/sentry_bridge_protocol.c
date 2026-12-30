@@ -73,6 +73,29 @@ bool SentryBridge_ParseSx(const uint8_t *frame, size_t length,
     return true;
 }
 
+bool SentryBridge_ParseSf(const uint8_t *frame, size_t length,
+                          SentryBridgeFireCommand *command, uint32_t now_ms)
+{
+    if (!frame || !command || length != SENTRY_BRIDGE_SF_SIZE ||
+        frame[0] != 'S' || frame[1] != 'F') {
+        return false;
+    }
+    if (SentryBridge_Crc16X25(frame, length - 2U) != read_u16(frame + length - 2U)) {
+        return false;
+    }
+    uint8_t flags = frame[2];
+    if ((flags & ~0x03U) != 0U || frame[3] != 0U) {
+        return false;
+    }
+    *command = (SentryBridgeFireCommand){
+        .friction_enabled = (flags & 0x01U) != 0U,
+        .feed_enabled = (flags & 0x02U) != 0U,
+        .received_ms = now_ms,
+        .valid = true,
+    };
+    return true;
+}
+
 size_t SentryBridge_BuildSt(const SentryBridgeTelemetry *telemetry,
                             uint8_t *frame, size_t capacity)
 {

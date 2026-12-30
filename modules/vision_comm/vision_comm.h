@@ -143,6 +143,7 @@ void VisionComm_RxCallback(uint8_t *buf, uint32_t len);
 /* Sentry bridge command state. A false return means the command is absent or
  * older than SENTRY_BRIDGE_CMD_TIMEOUT_MS and must not drive the chassis. */
 bool VisionComm_GetSentryCommand(SentryBridgeCommand *command);
+bool VisionComm_GetSentryFireCommand(SentryBridgeFireCommand *command);
 void VisionComm_SetSentryCommandTelemetry(float vx, float vy, float wz);
 void VisionComm_SetSentryMeasuredVelocity(float vx, float vy, float wz);
 void VisionComm_SetSentryMinorYaw(float minor_yaw_rad, bool valid);

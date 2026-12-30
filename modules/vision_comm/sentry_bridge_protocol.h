@@ -8,6 +8,7 @@
 #define SENTRY_BRIDGE_SX_SIZE 33U
 #define SENTRY_BRIDGE_ST_SIZE 39U
 #define SENTRY_BRIDGE_SY_SIZE 10U
+#define SENTRY_BRIDGE_SF_SIZE 6U
 #define SENTRY_BRIDGE_SP_RX_SIZE 29U
 #define SENTRY_BRIDGE_SP_TX_SIZE 43U
 #define SENTRY_BRIDGE_CMD_TIMEOUT_MS 250U
@@ -63,9 +64,18 @@ typedef struct {
     uint8_t is_attacked;
 } SentryBridgeTelemetry;
 
+typedef struct {
+    bool friction_enabled;
+    bool feed_enabled;
+    uint32_t received_ms;
+    bool valid;
+} SentryBridgeFireCommand;
+
 uint16_t SentryBridge_Crc16X25(const uint8_t *data, size_t length);
 bool SentryBridge_ParseSx(const uint8_t *frame, size_t length,
                            SentryBridgeCommand *command, uint32_t now_ms);
+bool SentryBridge_ParseSf(const uint8_t *frame, size_t length,
+                           SentryBridgeFireCommand *command, uint32_t now_ms);
 size_t SentryBridge_BuildSt(const SentryBridgeTelemetry *telemetry,
                             uint8_t *frame, size_t capacity);
 size_t SentryBridge_BuildSy(float minor_yaw_rad, bool valid,

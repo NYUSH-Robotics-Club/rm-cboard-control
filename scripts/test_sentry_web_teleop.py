@@ -812,6 +812,26 @@ class AutoModeAndRadarPtyTests(unittest.TestCase):
         self.control.close()
         self.assertTrue(pub.closed)
 
+    def test_hold_to_fire_sf_frame_and_safety_release(self):
+        with self.assertRaises(web.Conflict):
+            self.send("fire", firing=True)
+        self.send("arm")
+        st = self.send("fire", firing=True)
+        self.assertTrue(st["firing"])
+        self.assertEqual(self.ser.tx_log[-1], web.build_sf_frame(True, True))
+
+        # Releasing fire immediately sends SF(False, False).
+        st = self.send("fire", firing=False)
+        self.assertFalse(st["firing"])
+        self.assertEqual(self.ser.tx_log[-1], web.build_sf_frame(False, False))
+
+        # E-STOP while firing clears firing and emits SF(False, False).
+        self.send("fire", firing=True)
+        st = self.send("estop")
+        self.assertFalse(st["firing"])
+        self.assertFalse(st["armed"])
+        self.assertIn(web.build_sf_frame(False, False), self.ser.tx_log[-6:])
+
 
 if __name__ == "__main__":
     unittest.main()

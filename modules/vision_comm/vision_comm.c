@@ -21,6 +21,7 @@
 #include <math.h>
 
 static SentryBridgeCommand sentry_command;
+static SentryBridgeFireCommand sentry_fire_command;
 static SentryBridgeTelemetry sentry_telemetry;
 
 static const NavBridgeConfig *s_nav;
@@ -178,6 +179,17 @@ void VisionComm_RxCallback(uint8_t *buf, uint32_t len)
                         accepted = true;
                         frame_len = SENTRY_BRIDGE_SX_SIZE;
                     }
+                } else if (s_stream[1] == 'F') {
+                    if (s_used < SENTRY_BRIDGE_SF_SIZE) break;
+                    SentryBridgeFireCommand parsed_fire;
+                    if (SentryBridge_ParseSf(s_stream, SENTRY_BRIDGE_SF_SIZE,
+                                             &parsed_fire, BspTime_NowMs())) {
+                        BspCriticalState key = BspCritical_Enter();
+                        sentry_fire_command = parsed_fire;
+                        BspCritical_Exit(key);
+                        accepted = true;
+                        frame_len = SENTRY_BRIDGE_SF_SIZE;
+                    }
                 } else if (s_nav->enable_sp_vision && s_stream[1] == 'P') {
                     if (s_used < SENTRY_BRIDGE_SP_RX_SIZE) break;
                     SentrySpVisionCommand sp;
@@ -283,6 +295,18 @@ bool VisionComm_GetSentryCommand(SentryBridgeCommand *command)
         BspTime_NowMs() - sentry_command.received_ms > SENTRY_BRIDGE_CMD_TIMEOUT_MS)
         sentry_command.valid = false;
     *command = sentry_command;
+    BspCritical_Exit(critical);
+    return command->valid;
+}
+
+bool VisionComm_GetSentryFireCommand(SentryBridgeFireCommand *command)
+{
+    if (!command) return false;
+    BspCriticalState critical = BspCritical_Enter();
+    if (sentry_fire_command.valid &&
+        BspTime_NowMs() - sentry_fire_command.received_ms > SENTRY_BRIDGE_CMD_TIMEOUT_MS)
+        sentry_fire_command.valid = false;
+    *command = sentry_fire_command;
     BspCritical_Exit(critical);
     return command->valid;
 }

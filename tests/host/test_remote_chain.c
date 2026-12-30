@@ -36,6 +36,13 @@ bool VisionComm_GetSentryCommand(SentryBridgeCommand *command)
     if (command) *command = bridge_command;
     return bridge_valid;
 }
+static bool fire_valid;
+static SentryBridgeFireCommand fire_command;
+bool VisionComm_GetSentryFireCommand(SentryBridgeFireCommand *command)
+{
+    if (command) *command = fire_command;
+    return fire_valid;
+}
 static ChassisFollowConfig follow;
 static RobotConfig_t robot;
 static MotorSnapshot yaw_snapshot, minor_snapshot;
@@ -497,6 +504,15 @@ int main(void)
     assert(chassis.enabled && !chassis.spin_mode && fabsf(chassis.vy - .5f) < 1e-5f);
     assert(gimbal.yaw_speed_cap_rpm == 10 && fabsf(gimbal.pitch_rate + 0.25f) < 1e-5f &&
            !shooter.friction_enabled && !shooter.feed_enabled);
+    /* Fresh SF hold-to-fire activates friction + feed while autonomous & armed; release zeroes immediately. */
+    fire_valid = true;
+    fire_command = (SentryBridgeFireCommand){.friction_enabled = true, .feed_enabled = true, .valid = true};
+    CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(shooter.friction_enabled && shooter.feed_enabled);
+    fire_valid = false;
+    fire_command = (SentryBridgeFireCommand){0};
+    CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(!shooter.friction_enabled && !shooter.feed_enabled);
     /* Big yaw +90° CCW, minor yaw -45° CW across zero:
      * - SX/Nav2 follows pure big yaw (+90° -> +Y) so Odin1 on big yaw stays aligned
      *   even when minor yaw deflects or loses feedback.
