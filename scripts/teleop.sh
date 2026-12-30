@@ -4,8 +4,18 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PYTHON="${REPO_DIR}/.venv/bin/python"
-if [[ ! -x "${PYTHON}" ]]; then
+if [[ -f /opt/ros/humble/setup.bash ]]; then
+    set +u
+    source /opt/ros/humble/setup.bash
+    set -u
+fi
+
+# 优先使用可同时导入 serial 与 rclpy 的系统 Python（ROS 2 Humble 需要 Python 3.10 发布 /sentry/minor_yaw_rad）
+if /usr/bin/python3 -c "import serial, rclpy" >/dev/null 2>&1; then
+    PYTHON="/usr/bin/python3"
+elif [[ -x "${REPO_DIR}/.venv/bin/python" ]]; then
+    PYTHON="${REPO_DIR}/.venv/bin/python"
+else
     PYTHON="python3"
 fi
 

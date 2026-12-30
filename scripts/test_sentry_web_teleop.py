@@ -781,6 +781,37 @@ class AutoModeAndRadarPtyTests(unittest.TestCase):
         finally:
             os.close(fd)
 
+    def test_sy_minor_yaw_telemetry_forwarded(self):
+        from sentry_bridge import build_sy_frame
+
+        published = []
+
+        class StubPub:
+            def __init__(self):
+                self.started = False
+                self.closed = False
+
+            def start(self):
+                self.started = True
+
+            def publish(self, value):
+                published.append(value)
+
+            def close(self):
+                self.closed = True
+
+        pub = StubPub()
+        self.control.minor_yaw_pub = pub
+        self.ser.inject_rx(build_sy_frame(0.15, False) + build_sy_frame(-0.125, True))
+        self.control.start()
+        wait_until(lambda: len(published) == 1)
+        self.assertTrue(pub.started)
+        self.assertAlmostEqual(published[0], -0.125, places=6)
+        self.assertAlmostEqual(self.control.minor_yaw_rad, -0.125, places=6)
+        self.assertEqual(self.control.minor_yaw_frames, 1)
+        self.control.close()
+        self.assertTrue(pub.closed)
+
 
 if __name__ == "__main__":
     unittest.main()

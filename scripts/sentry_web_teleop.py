@@ -55,7 +55,8 @@ except ImportError:
 
 try:
     from sentry_bridge import (
-        McuStreamParser, RadarCommandParser, SP_RX_SIZE, SP_TX_SIZE, SX_SIZE,
+        DEFAULT_MINOR_YAW_TOPIC, McuStreamParser, RadarCommandParser,
+        SP_RX_SIZE, SP_TX_SIZE, SX_SIZE,
         acquire_port_lock, build_radar_telem_frame, build_sx_frame,
         configure_pty_slave, crc16_x25, install_pty_link, parse_sp_tx_frame,
         release_port_lock, remove_pty_link, resolve_serial_port, safe_write_fd,
@@ -565,13 +566,85 @@ def gimbal_input(data):
     return (yaw_rate, pitch_rate), (yaw_rate != 0.0 or pitch_rate != 0.0)
 
 
+class MinorYawRosPublisher:
+    """Optional ROS 2 publisher for /sentry/minor_yaw_rad (no TF/odom side effects)."""
+
+    def __init__(self, topic=DEFAULT_MINOR_YAW_TOPIC):
+        self.topic = topic
+        self._lock = threading.Lock()
+        self._rclpy = None
+        self._float32_cls = None
+        self._node = None
+        self._pub = None
+        self._owns_rclpy = False
+
+    def start(self):
+        with self._lock:
+            if self._node is not None:
+                return True
+            try:
+                import rclpy
+                from std_msgs.msg import Float32
+            except ImportError:
+                return False
+            try:
+                if not rclpy.ok():
+                    rclpy.init(args=None)
+                    self._owns_rclpy = True
+                self._node = rclpy.create_node("sentry_web_teleop_ros")
+                self._pub = self._node.create_publisher(Float32, self.topic, 10)
+                self._rclpy = rclpy
+                self._float32_cls = Float32
+                return True
+            except Exception as exc:
+                print(f"[teleop] ROS2 minor_yaw publisher disabled: {exc}", file=sys.stderr)
+                self._node = None
+                self._pub = None
+                return False
+
+    def publish(self, minor_yaw_rad):
+        with self._lock:
+            if self._node is None or self._pub is None or self._float32_cls is None:
+                return
+            try:
+                msg = self._float32_cls()
+                msg.data = float(minor_yaw_rad)
+                self._pub.publish(msg)
+                self._rclpy.spin_once(self._node, timeout_sec=0.0)
+            except Exception:
+                pass
+
+    def close(self):
+        with self._lock:
+            node = self._node
+            rclpy = self._rclpy
+            owns = self._owns_rclpy
+            self._node = None
+            self._pub = None
+            self._rclpy = None
+            self._float32_cls = None
+            self._owns_rclpy = False
+        if node is not None:
+            try:
+                node.destroy_node()
+            except Exception:
+                pass
+        if owns and rclpy is not None:
+            try:
+                if rclpy.ok():
+                    rclpy.shutdown()
+            except Exception:
+                pass
+
+
 class TeleopController:
     """The condition protects the entire transition through the last SX write."""
 
     def __init__(self, ser, *, rate_hz=DEFAULT_RATE_HZ, max_speed=DEFAULT_MAX_SPEED,
                  heartbeat_timeout_s=DEFAULT_HEARTBEAT_TIMEOUT_S, clock=time.monotonic,
                  record_dir=DEFAULT_RECORD_DIR, enable_swd_record=None,
-                 radar_link=None, auto_timeout_s=DEFAULT_AUTO_TIMEOUT_S):
+                 radar_link=None, auto_timeout_s=DEFAULT_AUTO_TIMEOUT_S,
+                 minor_yaw_pub=None):
         self.ser = ser
         self.rate_hz = rate_hz
         self.max_speed = min(max_speed, 1.0)
@@ -633,10 +706,20 @@ class TeleopController:
         self.sp_telemetry = {}
         self.sp_time = None
         self.sp_frames = 0
+        self.minor_yaw_rad = None
+        self.minor_yaw_frames = 0
+        if minor_yaw_pub is not None:
+            self.minor_yaw_pub = minor_yaw_pub
+        elif not isinstance(ser, MockSerial):
+            self.minor_yaw_pub = MinorYawRosPublisher()
+        else:
+            self.minor_yaw_pub = None
         swd_on = (not isinstance(ser, MockSerial)) if enable_swd_record is None else bool(enable_swd_record)
         self.recorder = TeleopRecorder(record_dir, enable_swd=swd_on)
 
     def start(self):
+        if self.minor_yaw_pub is not None:
+            self.minor_yaw_pub.start()
         if self.radar_link_requested:
             master_fd, slave_fd = pty.openpty()
             try:
@@ -676,6 +759,8 @@ class TeleopController:
             except OSError:
                 pass
             self.radar_master = None
+        if self.minor_yaw_pub is not None:
+            self.minor_yaw_pub.close()
         self.ser.close()
 
     def _radar_reader(self):
@@ -986,6 +1071,14 @@ class TeleopController:
                         }
                         self.sp_frames += 1
                         self.sp_time = self.clock()
+                elif kind == "sy":
+                    minor_yaw_rad, minor_yaw_valid = values
+                    if minor_yaw_valid and math.isfinite(minor_yaw_rad):
+                        with self.changed:
+                            self.minor_yaw_rad = float(minor_yaw_rad)
+                            self.minor_yaw_frames += 1
+                        if self.minor_yaw_pub is not None:
+                            self.minor_yaw_pub.publish(float(minor_yaw_rad))
 
     def page_open(self):
         with self.changed:
