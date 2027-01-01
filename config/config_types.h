@@ -47,7 +47,9 @@ typedef struct {
 typedef struct {
     bool enabled;                /* 关闭时大 yaw 独立控制，小 yaw 保持零输出。 */
     bool follow_disabled;        /* true 时小 yaw 单独调参，大 yaw 保持零输出而不启动跟随。 */
-    uint16_t minor_center_ticks; /* 机械中位，0..8191。 */
+    uint16_t minor_center_ticks; /* 机械中位，0..8191；用于软限位与大 yaw 跟随死区。 */
+    float minor_chassis_offset_deg;   /* minor_center_ticks 相对底盘跟随零点的逆时针偏角(度)；0 时以中位为零点。 */
+    float minor_telemetry_offset_deg; /* minor_center_ticks 相对 Odin1 反方向(base_link +X)的逆时针偏角(度)；用于 SY minor_yaw_rad。 */
     float minor_half_range_deg;  /* 中位两侧对称主动软限位，(0, 95] 度。 */
     float minor_safe_half_range_deg; /* 越界立即断力锁定的安全半行程；0 时兼容沿用 minor_half_range_deg + 10°。 */
     int8_t minor_ccw_sign;       /* 俯视逆时针方向的编码增量符号。 */

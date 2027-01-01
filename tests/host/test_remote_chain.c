@@ -28,8 +28,10 @@ static bool bridge_valid;
 static float cmd_vx;
 void VisionComm_SetSentryCommandTelemetry(float vx, float vy, float wz)
 { cmd_vx = vx; (void)vy; (void)wz; }
+static float last_minor_yaw_rad;
+static bool last_minor_yaw_valid;
 void VisionComm_SetSentryMinorYaw(float minor_yaw_rad, bool valid)
-{ (void)minor_yaw_rad; (void)valid; }
+{ last_minor_yaw_rad = minor_yaw_rad; last_minor_yaw_valid = valid; }
 static SentryBridgeCommand bridge_command;
 bool VisionComm_GetSentryCommand(SentryBridgeCommand *command)
 {
@@ -518,6 +520,8 @@ int main(void)
      *   even when minor yaw deflects or loses feedback.
      * - RC manual follow combines big + minor yaw (+45° -> +X,+Y) for gun-forward driving. */
     dy.minor_center_ticks = 64;
+    dy.minor_chassis_offset_deg = 0.0f;
+    dy.minor_telemetry_offset_deg = 0.0f;
     minor_snapshot = yaw_snapshot;
     minor_snapshot.position = 8192 + 64 - 1024;
     CmdController_Task(now_ms); MsgCenter_Dispatch();
@@ -581,6 +585,20 @@ int main(void)
     CmdController_Task(now_ms); MsgCenter_Dispatch();
     assert(chassis.enabled && fabsf(chassis.vx - .353553f) < 1e-4f &&
            fabsf(chassis.vy - .353553f) < 1e-4f);
+    assert(last_minor_yaw_valid && fabsf(last_minor_yaw_rad + 0.78539816f) < 1e-4f);
+    /* Decoupled minor_chassis_offset_deg and minor_telemetry_offset_deg:
+     * shift center +45° while keeping chassis follow unchanged (-45° offset)
+     * and zeroing SY minor_yaw_rad at the old -45° position (+90° offset). */
+    dy.minor_center_ticks = 64 + 1024;
+    dy.minor_chassis_offset_deg = 45.0f;
+    dy.minor_telemetry_offset_deg = 90.0f;
+    CmdController_Task(now_ms); MsgCenter_Dispatch();
+    assert(chassis.enabled && fabsf(chassis.vx - .353553f) < 1e-4f &&
+           fabsf(chassis.vy - .353553f) < 1e-4f);
+    assert(last_minor_yaw_valid && fabsf(last_minor_yaw_rad) < 1e-4f);
+    dy.minor_center_ticks = 64;
+    dy.minor_chassis_offset_deg = 0.0f;
+    dy.minor_telemetry_offset_deg = 0.0f;
     minor_snapshot.feedback_timestamp_ms = now_ms - 21U;
     CmdController_Task(now_ms); MsgCenter_Dispatch();
     assert(!chassis.enabled);

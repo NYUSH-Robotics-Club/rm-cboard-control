@@ -14,8 +14,10 @@
 
 #define SENTRY_STEER_A_ZERO 5143.0f  /* 正后舵轮 (-R,0) 零点：平行度微调值 1047 + 半圈 4096 ticks。 */
 #define SENTRY_STEER_B_ZERO 6500.0f  /* 正前舵轮偏心反向基准，保持轮面平行度微调值。 */
-#define SENTRY_YAW_FORWARD 5243U     /* 2026-12-28 双角度IMU闭环标定（1147 翻转 180°/+4096 ticks，对齐 C 板 -Y 枪口正前） */
-#define SENTRY_SMALL_YAW_CENTER 4114U /* 实测硬限位 3802(右)..4426(左)，受机构遮挡总行程 27.4° (±13.7°) */
+#define SENTRY_YAW_FORWARD 5243U             /* 2026-12-28 双角度IMU闭环标定（1147 翻转 180°/+4096 ticks，对齐 C 板 -Y 枪口正前） */
+#define SENTRY_SMALL_YAW_CENTER 4157U        /* 2026-12-30 实测硬限位 3759(右)..4554(左)，总行程 34.9° (±17.45°) */
+#define SENTRY_SMALL_YAW_CHASSIS_ZERO 4114U  /* 保留原底盘跟随零点（配对 SENTRY_YAW_FORWARD=5243），不改变底盘前进方向逻辑 */
+#define SENTRY_SMALL_YAW_ODIN_OPPOSITE 3759U /* 2026-12-30 实测小 yaw 最右侧即与 Odin1 正相反（base_link +X），SY minor_yaw_rad 以此为 0 */
 #define SENTRY_PITCH_ZERO 5549.0f     /* 实测 IMU pitch=0.0° 水平编码 */
 #define SENTRY_PITCH_MIN 5495.0f      /* 主动运动下限：实测下限 5449 + 2° 安全余量 */
 #define SENTRY_PITCH_MAX 6135.0f      /* 主动运动上限：实测硬限位 6157 - 1° 安全余量，防顶止挡 */
@@ -71,10 +73,17 @@ static const DualYawConfig s_dual_yaw = {
     .enabled = SENTRY_DUAL_YAW_ENABLED,
     .follow_disabled = SENTRY_DUAL_YAW_FOLLOW_DISABLED,
     .minor_center_ticks = SENTRY_SMALL_YAW_CENTER,
-    /* 实测硬限位 ±13.7° (3802..4426)，主动软限位 ±9.0° (3909..4319)，
-     * 越界立即断力线 ±12.5° (3830..4398)，比物理硬限位早 1.2° 切零力矩并防边缘反复重启。 */
-    .minor_half_range_deg = 9.0f,
-    .minor_safe_half_range_deg = 12.5f,
+    /* 小 yaw 行程改变后将软限位中位(4157)与底盘跟随零点(4114)、Odin1 反方向零点(3759)解耦。 */
+    .minor_chassis_offset_deg =
+        ((float)((int32_t)SENTRY_SMALL_YAW_CENTER - (int32_t)SENTRY_SMALL_YAW_CHASSIS_ZERO) *
+         (360.0f / 8192.0f)),
+    .minor_telemetry_offset_deg =
+        ((float)((int32_t)SENTRY_SMALL_YAW_CENTER - (int32_t)SENTRY_SMALL_YAW_ODIN_OPPOSITE) *
+         (360.0f / 8192.0f)),
+    /* 实测硬限位 ±17.45° (3759..4554)，主动软限位 ±13.0° (3861..4453)，
+     * 越界立即断力线 ±16.0° (3793..4521)，比物理硬限位早 ~1.45° 切零力矩并防边缘反复重启。 */
+    .minor_half_range_deg = 13.0f,
+    .minor_safe_half_range_deg = 16.0f,
     /* 实测俯视顺时针转（左->右）时编码器与顶部 IMU yaw 同步减小 -> CCW 编码增大 (+1)。 */
     .minor_ccw_sign = 1,
     /* 2.0° 内小幅微调仅小 yaw 响应；连续转向超 2.0° 后大 yaw 平滑前馈巡航；

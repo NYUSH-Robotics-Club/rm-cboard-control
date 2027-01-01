@@ -97,14 +97,18 @@ static void update_yaw_heading(void) {
         MotorSnapshot minor;
         if (dy->minor_center_ticks >= 8192U ||
             (dy->minor_ccw_sign != 1 && dy->minor_ccw_sign != -1) ||
+            !isfinite(dy->minor_chassis_offset_deg) ||
+            !isfinite(dy->minor_telemetry_offset_deg) ||
             !isfinite(snapshot.speed) || !yaw_snapshot(MOTOR_ROLE_GIMBAL_YAW_MINOR, &minor) ||
             !isfinite(minor.speed)) return;
         float offset = remainderf(minor.position - dy->minor_center_ticks, 8192.0f);
         float minor_deg = offset * (360.0f / 8192.0f) * dy->minor_ccw_sign;
-        s_minor_yaw_rad = minor_deg * 0.0174532925f;
+        float minor_telemetry_deg = normalize_angle_180(minor_deg + dy->minor_telemetry_offset_deg);
+        float minor_chassis_deg = normalize_angle_180(minor_deg + dy->minor_chassis_offset_deg);
+        s_minor_yaw_rad = minor_telemetry_deg * 0.0174532925f;
         s_minor_yaw_valid = isfinite(s_minor_yaw_rad);
         /* yaw_relative_deg 为底盘相对小 Yaw（枪口）的逆时针角；小 yaw 逆时针转时底盘相对角减小。 */
-        s_input.yaw_relative_deg = normalize_angle_180(s_input.yaw_relative_deg - minor_deg);
+        s_input.yaw_relative_deg = normalize_angle_180(s_input.yaw_relative_deg - minor_chassis_deg);
         /* 合成航向的有效期取决于较旧的反馈，毫秒计数可回绕。 */
         if ((int32_t)(minor.feedback_timestamp_ms - snapshot.feedback_timestamp_ms) < 0)
             s_input.yaw_feedback_ms = minor.feedback_timestamp_ms;

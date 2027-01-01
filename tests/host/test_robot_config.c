@@ -96,10 +96,12 @@ int main(void)
     assert(robot->chassis_follow->yaw_ccw_sign == -1);
     assert(robot->total_motor_count == 10 && robot->gimbal_motor_count == 3);
     const DualYawConfig *dy = robot->dual_yaw;
-    assert(dy && dy->enabled && !dy->follow_disabled && dy->minor_center_ticks == 4114 && dy->minor_ccw_sign == 1);
-    assert(dy->minor_half_range_deg == 9 && dy->minor_safe_half_range_deg == 12.5f &&
+    assert(dy && dy->enabled && !dy->follow_disabled && dy->minor_center_ticks == 4157 && dy->minor_ccw_sign == 1);
+    assert(dy->minor_half_range_deg == 13.0f && dy->minor_safe_half_range_deg == 16.0f &&
            dy->follow_deadband_deg == 2.0f && dy->follow_hold_deadband_deg == 6.0f &&
            dy->follow_kp_rpm_per_deg == 0.8f && dy->follow_max_rpm == 80);
+    assert(dy->minor_chassis_offset_deg > 1.88f && dy->minor_chassis_offset_deg < 1.90f);
+    assert(dy->minor_telemetry_offset_deg > 17.48f && dy->minor_telemetry_offset_deg < 17.50f);
     for (unsigned i = 0; i < 2; ++i) {
         assert(robot->swerve->modules[i].drive_motor_id == i+1);
         assert(robot->swerve->modules[i].steer_motor_id == i+3);
